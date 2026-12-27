@@ -1,0 +1,2002 @@
+//! OpenAI-compatible HTTP surface + local extras.
+//!
+//! Routes
+//!   GET  /                       web UI
+//!   GET  /health, /v1/health
+//!   GET  /v1/models, /v1/models/:id
+//!   POST /v1/chat/completions    (stream + non-stream)
+//!   POST /v1/completions
+//!   POST /v1/think               local plan as JSON (no generation)
+//!   GET  /api/state              engine + config
+//!   POST /api/load               { "path": "...", "ctx": 2048 }
+//!   POST /api/unload
+//!   GET  /api/search?q=...       raw search results
+//!
+//! Generation runs on `spawn_blocking` because llama.cpp is CPU-bound and must
+//! not stall the async runtime. Streaming pipes tokens through a bounded
+//! channel; if the client disconnects the channel closes and the C callback
+//! sees an error, which flips the cancel flag.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_void};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::ctxmgr::{budget, pretrim};
+use crate::engine_state::Engine;
+use crate::search::{render_for_prompt, Searcher};
+use crate::think;
+
+#[derive(Clone)]
+pub struct Config {
+    pub model_path: Option<PathBuf>,
+    pub model_id: String,
+    pub n_ctx: u32,
+    pub n_threads: u32,
+    pub token: Option<String>,
+    pub search_pages: usize,
+    pub search_chars: usize,
+    /// Base URL of a RustXNG instance (`/search?format=json` + `/extract`).
+    /// On Android this is the bundled binary; on desktop, whatever is running.
+    pub rustxng: String,
+}
+
+pub struct ApiLog {
+    pub ts: u64,
+    pub client: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub ok: bool,
+    pub ms: u64,
+}
+
+impl ApiLog {
+    fn to_json(&self) -> Value {
+        json!({
+            "ts": self.ts,
+            "client": self.client,
+            "method": self.method,
+            "path": self.path,
+            "status": self.status,
+            "ok": self.ok,
+            "ms": self.ms,
+        })
+    }
+}
+
+pub struct App {
+    pub engine: Mutex<Engine>,
+    pub cfg: Config,
+    pub searcher: Searcher,
+    /// Set while a request owns the engine. llama.cpp is not re-entrant, so a
+    /// second stream cannot queue behind the first one: it would sit in the
+    /// mutex, block a tokio worker and make the whole server look dead.
+    pub busy: AtomicBool,
+    /// Async FIFO 1-slot queue so parallel coding-agent calls wait cleanly
+    /// instead of failing immediately with HTTP 409 (dropped waiters abort free).
+    pub queue: Arc<tokio::sync::Semaphore>,
+    pub api_logs: Mutex<std::collections::VecDeque<ApiLog>>,
+}
+
+/// Cancels the generation when the response stream is dropped. Axum/hyper drop
+/// the body future as soon as the socket goes away (user pressed Stop, app
+/// killed, network lost), which is a much earlier and more reliable signal than
+/// noticing that a channel send failed.
+struct CancelOnDrop {
+    flag: Arc<AtomicI32>,
+    active: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicI32>) -> Self {
+        Self { flag, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.active {
+            log::warn!("client dropped; cancelling generation");
+            self.flag.store(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Flips `busy` back when the owning generation finishes, panics or errors.
+struct BusyGuard(Shared);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn busy() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {
+                "message": "engine is generating another response; stop that stream first",
+                "type": "busy",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Wait for the single-engine slot, polling `cancel` every 500ms so a dropped
+/// client stops waiting. Returns None on cancel or deadline.
+async fn acquire_slot(
+    q: &Arc<tokio::sync::Semaphore>,
+    cancel: &Arc<AtomicI32>,
+    timeout: std::time::Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let wait = (deadline - now).min(std::time::Duration::from_millis(500));
+        match tokio::time::timeout(wait, q.clone().acquire_owned()).await {
+            Ok(Ok(p)) => return Some(p),
+            Ok(Err(_)) => return None,
+            Err(_) => continue,
+        }
+    }
+}
+
+pub type Shared = Arc<App>;
+
+pub fn router(app: Shared) -> Router {
+    Router::new()
+        .route("/", get(root))
+        .route("/health", get(health))
+        .route("/v1/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_one))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completion))
+        .route("/v1/think", post(think_only))
+        .route("/api/state", get(state))
+        .route("/api/load", post(load))
+        .route("/api/unload", post(unload))
+        .route("/api/search", get(search))
+        .route("/api/logs", get(get_logs))
+        .route("/api/logs/clear", post(clear_logs))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), log_request))
+        .with_state(app)
+}
+
+async fn log_request(
+    State(app): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    // Skip noisy background polls so real API traffic stays readable.
+    if path == "/api/state" || path == "/api/logs" || path == "/api/logs/clear" {
+        return next.run(req).await;
+    }
+    let method = req.method().to_string();
+    let client = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let t0 = std::time::Instant::now();
+    let push = |app: &App, client: String, method: String, path: String, status: u16, ms: u64| {
+        if let Ok(mut logs) = app.api_logs.lock() {
+            if logs.len() >= 200 {
+                logs.pop_front();
+            }
+            logs.push_back(ApiLog {
+                ts: now_secs(),
+                client,
+                method,
+                path,
+                status,
+                ok: status < 400,
+                ms,
+            });
+        }
+    };
+    struct LogOnDrop {
+        app: Shared,
+        client: String,
+        method: String,
+        path: String,
+        t0: std::time::Instant,
+        done: bool,
+    }
+    impl Drop for LogOnDrop {
+        fn drop(&mut self) {
+            if !self.done {
+                if let Ok(mut logs) = self.app.api_logs.lock() {
+                    if logs.len() >= 200 {
+                        logs.pop_front();
+                    }
+                    logs.push_back(ApiLog {
+                        ts: now_secs(),
+                        client: std::mem::take(&mut self.client),
+                        method: std::mem::take(&mut self.method),
+                        path: std::mem::take(&mut self.path),
+                        status: 499,
+                        ok: false,
+                        ms: self.t0.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        }
+    }
+    let mut guard = LogOnDrop {
+        app: app.clone(),
+        client: client.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        t0,
+        done: false,
+    };
+    let resp = next.run(req).await;
+    guard.done = true;
+    push(&app, client, method, path, resp.status().as_u16(), t0.elapsed().as_millis() as u64);
+    resp
+}
+
+async fn get_logs(State(app): State<Shared>) -> Response {
+    let items: Vec<Value> = app
+        .api_logs
+        .lock()
+        .map(|logs| logs.iter().rev().map(ApiLog::to_json).collect())
+        .unwrap_or_default();
+    Json(json!({ "logs": items })).into_response()
+}
+
+async fn clear_logs(State(app): State<Shared>) -> Response {
+    if let Ok(mut logs) = app.api_logs.lock() {
+        logs.clear();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn root() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        crate::web::INDEX_HTML,
+    )
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
+    let Some(tok) = &cfg.token else { return true };
+    let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    v.strip_prefix("Bearer ").map(|t| t.trim() == tok).unwrap_or(false)
+}
+
+async fn health(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    // try_lock: during generation the engine mutex is held for a long time and
+    // a blocking lock here would park a runtime worker thread and stall every
+    // other request, `/health` included.
+    let (loaded, n_ctx, model, llama) = match app.engine.try_lock() {
+        Ok(e) => {
+            let st = e.stats();
+            (e.is_loaded(), st.n_ctx, st.model, st.llama_version)
+        }
+        Err(_) => (true, app.cfg.n_ctx, app.cfg.model_id.clone(), "busy".to_string()),
+    };
+    Json(json!({
+        "status": "ok",
+        "model": model,
+        "loaded": loaded,
+        "n_ctx": n_ctx,
+        "llama": llama,
+        "generating": app.busy.load(Ordering::SeqCst),
+    }))
+    .into_response()
+}
+
+async fn models(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let created = now_secs();
+    let mut data = vec![
+        json!({
+            "id": app.cfg.model_id,
+            "object": "model",
+            "created": created,
+            "owned_by": "android-ai",
+        }),
+        json!({
+            "id": "combo",
+            "object": "model",
+            "created": created,
+            "owned_by": "android-ai",
+            "description": "sequential multi-model combo with hold-result and RAM-safe load/unload",
+        }),
+    ];
+    if let Some(dir) = model_dir(&app) {
+        for p in list_gguf_files(&dir) {
+            if let Some(name) = p.file_name().map(|s| s.to_string_lossy().into_owned()) {
+                data.push(json!({
+                    "id": name,
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "android-ai",
+                }));
+            }
+        }
+    }
+    Json(json!({
+        "object": "list",
+        "data": data,
+    }))
+    .into_response()
+}
+
+async fn model_one(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let known = id == app.cfg.model_id
+        || id == "combo"
+        || resolve_model_path(&app, &id).is_some();
+    if !known {
+        return (StatusCode::NOT_FOUND, "no such model").into_response();
+    }
+    Json(json!({
+        "id": id,
+        "object": "model",
+        "created": now_secs(),
+        "owned_by": "android-ai",
+    }))
+    .into_response()
+}
+
+async fn state(State(app): State<Shared>) -> Response {
+    let Ok(e) = app.engine.try_lock() else {
+        // An in-flight generation holds the engine lock. Report the same shape
+        // the idle reply has (the UI reads loaded/model_path/n_ctx from here),
+        // minus the stats that would need the lock.
+        return Json(json!({
+            "model_id": app.cfg.model_id,
+            "model_path": app.cfg.model_path.as_ref().map(|p| p.display().to_string()),
+            "loaded": true,
+            "n_ctx": app.cfg.n_ctx,
+            "n_threads": app.cfg.n_threads,
+            "generating": true,
+            "busy": "engine locked by an in-flight generation",
+        }))
+        .into_response();
+    };
+    let st = e.stats();
+    let active_path = if !e.model_path.as_os_str().is_empty() {
+        Some(e.model_path.display().to_string())
+    } else {
+        app.cfg.model_path.as_ref().map(|p| p.display().to_string())
+    };
+    let mut v = json!({
+        "model_id": e.model_id,
+        "model_path": active_path,
+        "loaded": e.is_loaded(),
+        "n_ctx": st.n_ctx,
+        "n_threads": app.cfg.n_threads,
+        "llama": st.llama_version,
+        "stats": st,
+    });
+    v["mem"] = meminfo();
+    Json(v).into_response()
+}
+
+fn mem_available_mb() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                return Some(kb / 1024);
+            }
+        }
+    }
+    None
+}
+
+fn model_dir(app: &App) -> Option<PathBuf> {
+    app.cfg
+        .model_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+}
+
+fn list_gguf_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn resolve_model_path(app: &App, name: &str) -> Option<PathBuf> {
+    let dir = model_dir(app)?;
+    let files = list_gguf_files(&dir);
+    let wanted = name.trim();
+    if wanted.is_empty() || wanted == app.cfg.model_id || wanted == "combo" {
+        return None;
+    }
+    // Only allow files inside the configured model directory (no path traversal).
+    files.into_iter().find(|p| {
+        let fname = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        fname == wanted || stem == wanted
+    })
+}
+
+/// Strictly single-model RAM-safe switch: always unloads the current model
+/// before loading the next, then verifies MemAvailable before calling llama.cpp.
+fn switch_engine_if_needed(
+    engine: &mut Engine,
+    path: &std::path::Path,
+    ctx: u32,
+    threads: u32,
+) -> Result<i64, String> {
+    if engine.is_loaded() && engine.model_path == path {
+        return Ok(0);
+    }
+    if engine.is_loaded() {
+        log::info!("ram-guard: unloading {} before loading {}", engine.model_id, path.display());
+        engine.unload();
+    }
+    let file_mb = std::fs::metadata(path).map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+    if let Some(avail) = mem_available_mb() {
+        // Reserve ~200 MB headroom so Android's LMK does not kill the foreground service.
+        let need_mb = file_mb.saturating_add(200);
+        log::info!("ram-guard: target={} ({} MB) MemAvailable={} MB", path.display(), file_mb, avail);
+        if avail < need_mb {
+            return Err(format!(
+                "insufficient RAM to load {} ({file_mb} MB, need ~{need_mb} MB free, have {avail} MB)",
+                path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
+        }
+    }
+    let id = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into());
+    *engine = Engine::new(path.to_path_buf(), id, ctx, threads);
+    engine.load()?;
+    Ok(engine.load_ms)
+}
+
+fn meminfo() -> Value {
+    let mut map = serde_json::Map::new();
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        for line in s.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if matches!(k, "MemTotal:" | "MemAvailable:" | "MemFree:" | "SwapTotal:" | "SwapFree:") {
+                    if let Ok(kb) = v.parse::<u64>() {
+                        map.insert(k.trim_end_matches(':').into(), json!(kb / 1024));
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+#[derive(Deserialize)]
+struct LoadReq {
+    path: Option<String>,
+    ctx: Option<u32>,
+    threads: Option<u32>,
+}
+
+async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
+    let path = req
+        .path
+        .map(PathBuf::from)
+        .or_else(|| app.cfg.model_path.clone());
+    let Some(path) = path else {
+        return (StatusCode::BAD_REQUEST, "no model path configured").into_response();
+    };
+    if !path.exists() {
+        return (StatusCode::BAD_REQUEST, format!("not found: {}", path.display())).into_response();
+    }
+    let ctx = req.ctx.unwrap_or(app.cfg.n_ctx);
+    let threads = req.threads.unwrap_or(app.cfg.n_threads);
+    let id = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into());
+    let app2 = app.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut e = app2.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
+        e.unload();
+        *e = Engine::new(path, id, ctx, threads);
+        e.load().map(|_| e.stats())
+    })
+    .await;
+    match res {
+        Ok(Ok(st)) => Json(json!({"loaded": true, "stats": st})).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn unload(State(app): State<Shared>) -> Response {
+    let app2 = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        app2.engine.lock().unwrap().unload();
+    })
+    .await;
+    Json(json!({"loaded": false})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+    pages: Option<usize>,
+}
+
+async fn search(State(app): State<Shared>, Query(p): Query<SearchQuery>) -> Response {
+    let Some(q) = p.q.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "missing q").into_response();
+    };
+    let r = app.searcher.search(&q, p.limit.unwrap_or(6)).await;
+    let _ = p.pages;
+    Json(r).into_response()
+}
+
+#[derive(Deserialize, Clone)]
+struct Msg {
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+#[derive(Deserialize)]
+struct ChatReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    messages: Vec<Msg>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<i32>,
+    /// "local" (default when true) | "model" | "none"
+    #[serde(default)]
+    think: Option<Value>,
+    #[serde(default)]
+    web: bool,
+    #[serde(default)]
+    seed: Option<u32>,
+    /// Combo mode for coding agents: `true` (auto-use all `.gguf` in model dir, max 3)
+    /// or `["modelA.gguf", "modelB.gguf"]`. Runs sequentially with unload-before-load.
+    #[serde(default)]
+    combo: Option<Value>,
+    /// Optional model filename used to synthesize/combine held drafts.
+    #[serde(default)]
+    combiner: Option<String>,
+    /// Buffer intermediate and final output until generation finishes completely.
+    #[serde(default)]
+    hold_result: bool,
+    /// Allow auto-switching models when `model` names a `.gguf` file on disk.
+    #[serde(default)]
+    auto_switch: bool,
+    /// Unload the active model immediately after finishing this request to free RAM.
+    #[serde(default)]
+    unload_after: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ComboPlan {
+    drafts: Vec<PathBuf>,
+    combiner: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct DraftRecord {
+    model: String,
+    tokens: u32,
+    gen_ms: u64,
+    load_ms: i64,
+    finish: String,
+    answer_chars: usize,
+    #[serde(skip_serializing)]
+    answer: String,
+    #[serde(skip_serializing)]
+    reasoning: String,
+}
+
+fn resolve_combo_plan(
+    available: &[PathBuf],
+    req_combo: &Option<Value>,
+    req_model: &Option<String>,
+    req_combiner: &Option<String>,
+) -> Result<Option<ComboPlan>, String> {
+    let model_is_combo = req_model.as_deref() == Some("combo");
+    let drafts: Vec<PathBuf> = match req_combo {
+        Some(Value::Bool(true)) => available.iter().take(3).cloned().collect(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for item in arr {
+                let name = item.as_str().ok_or_else(|| "combo entries must be strings".to_string())?;
+                let found = available
+                    .iter()
+                    .find(|p| {
+                        p.file_name().and_then(|s| s.to_str()) == Some(name)
+                            || p.file_stem().and_then(|s| s.to_str()) == Some(name)
+                    })
+                    .cloned()
+                    .ok_or_else(|| format!("combo model not found: {name}"))?;
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+            out
+        }
+        Some(Value::Bool(false)) | Some(Value::Null) => return Ok(None),
+        Some(_) => return Err("combo must be boolean or array of model filenames".into()),
+        None if model_is_combo => available.iter().take(3).cloned().collect(),
+        None => return Ok(None),
+    };
+    if drafts.is_empty() {
+        return Err("no .gguf models found for combo mode".into());
+    }
+    let combiner = if let Some(name) = req_combiner {
+        let found = available
+            .iter()
+            .find(|p| {
+                p.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
+                    || p.file_stem().and_then(|s| s.to_str()) == Some(name.as_str())
+            })
+            .cloned()
+            .ok_or_else(|| format!("combiner model not found: {name}"))?;
+        Some(found)
+    } else if drafts.len() >= 2 {
+        drafts.last().cloned()
+    } else {
+        None
+    };
+    Ok(Some(ComboPlan { drafts, combiner }))
+}
+
+fn build_combine_prompt(
+    base_pairs: &[(String, String)],
+    drafts: &[DraftRecord],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut user_req = String::new();
+    for (role, text) in base_pairs {
+        if role == "system" {
+            out.push((role.clone(), text.clone()));
+        } else if role == "user" {
+            user_req = text.clone();
+        }
+    }
+    let mut body = String::from(
+        "You are a senior coding-agent reviewer and synthesizer. \
+Multiple local models drafted answers to the user request below (held before sending). \
+Combine the strongest parts, catch bugs, edge cases, or hallucinations, keep exact code/paths/API names, \
+and return ONE clean, final answer. Do not mention drafts or model names unless necessary.\n\n",
+    );
+    body.push_str("### User Request\n");
+    body.push_str(&user_req);
+    body.push_str("\n\n### Held Drafts\n");
+    for (i, d) in drafts.iter().enumerate() {
+        let content = if d.answer.trim().is_empty() {
+            d.reasoning.trim()
+        } else {
+            d.answer.trim()
+        };
+        body.push_str(&format!("\n[Draft {} — {}]\n{}\n", i + 1, d.model, content));
+    }
+    body.push_str("\n### Final Synthesized Answer\n");
+    out.push(("user".to_string(), body));
+    out
+}
+
+fn think_mode(v: &Option<Value>) -> &'static str {
+    match v {
+        None => "none",
+        Some(Value::Bool(true)) => "local",
+        Some(Value::Bool(false)) => "none",
+        Some(Value::String(s)) => match s.as_str() {
+            "local" | "model" => Box::leak(s.clone().into_boxed_str()),
+            _ => "none",
+        },
+        _ => "none",
+    }
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn to_pairs(msgs: &[Msg]) -> Vec<(String, String)> {
+    msgs.iter()
+        .map(|m| (m.role.clone(), text_of(&m.content)))
+        .collect()
+}
+
+fn clip_utf8_head(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[trimmed]", &s[..end])
+}
+
+fn clip_utf8_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[trimmed]…{}", &s[start..])
+}
+
+/// Hard character clamp after `pretrim`: OpenCode sends huge system prompts /
+/// tool schemas (10k+ tokens) that `pretrim` keeps whole. Keep the tail of the
+/// latest user message and trim oversized system/other messages to fit `n_ctx`.
+fn fit_pairs_to_budget(mut pairs: Vec<(String, String)>, max_chars: usize) -> Vec<(String, String)> {
+    let total: usize = pairs.iter().map(|(_, c)| c.len()).sum();
+    if total <= max_chars || pairs.is_empty() {
+        return pairs;
+    }
+    let last_idx = pairs.len() - 1;
+    let user_cap = (max_chars * 6 / 10).max(256);
+    if pairs[last_idx].1.len() > user_cap {
+        pairs[last_idx].1 = clip_utf8_tail(&pairs[last_idx].1, user_cap);
+    }
+    let used_last = pairs[last_idx].1.len();
+    let mut rem = max_chars.saturating_sub(used_last);
+    for (i, (role, content)) in pairs.iter_mut().enumerate() {
+        if i == last_idx {
+            continue;
+        }
+        if rem == 0 {
+            content.clear();
+            continue;
+        }
+        let share = if role == "system" { rem.min(max_chars / 2) } else { rem };
+        if content.len() > share {
+            *content = clip_utf8_head(content, share);
+        }
+        rem = rem.saturating_sub(content.len());
+    }
+    pairs.retain(|(_, c)| !c.is_empty());
+    pairs
+}
+
+async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<ChatReq>) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if req.messages.is_empty() {
+        return (StatusCode::BAD_REQUEST, "messages empty").into_response();
+    }
+    let mode = think_mode(&req.think);
+    let mut pairs = to_pairs(&req.messages);
+    let last_user = pairs
+        .iter()
+        .rev()
+        .find(|(r, _)| r == "user")
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+
+    // 0. FIFO async queue (1 engine slot). Non-streaming requests wait here for
+    //    a slot; streaming requests acquire inside the SSE task so headers +
+    //    keep-alive heartbeats go out immediately even while queued.
+    let stream = req.stream;
+    let cancel = Arc::new(AtomicI32::new(0));
+    let early_permit = if stream {
+        None
+    } else {
+        match acquire_slot(&app.queue, &cancel, std::time::Duration::from_secs(600)).await {
+            Some(p) => {
+                app.busy.store(true, Ordering::SeqCst);
+                Some((p, BusyGuard(app.clone())))
+            }
+            None => return busy(),
+        }
+    };
+
+    // 1. local thinking: a scratchpad derived from the user's own words
+    let mut think_plan = None;
+    if mode == "local" {
+        let p = think::plan(&last_user, pairs.len() > 1);
+        think_plan = Some(p.clone());
+    }
+
+    // 2. web search: run it before touching the model so the note lands in the
+    //    prompt and the plan knows about it
+    let mut search_note = None;
+    let mut search_json = None;
+    if req.web {
+        let q = think::plan(&last_user, false)
+            .search_query
+            .unwrap_or_else(|| last_user.chars().take(120).collect());
+        let r = app.searcher.search(&q, 5).await;
+        search_note = Some(render_for_prompt(&r, 1800));
+        search_json = Some(serde_json::to_value(&r).unwrap_or(Value::Null));
+    }
+
+    let ctx = match app.engine.try_lock() {
+        Ok(e) if e.is_loaded() => e.n_ctx,
+        _ => app.cfg.n_ctx,
+    };
+    let bud = budget(ctx, req.max_tokens);
+
+    // 3. prompt assembly: system rules, scratchpad, search note, history
+    let mut prompt_pairs: Vec<(String, String)> = Vec::new();
+    if !pairs.iter().any(|(r, _)| r == "system") {
+        prompt_pairs.push(("system".to_string(), default_system(mode)));
+    }
+    if let Some(p) = &think_plan {
+        prompt_pairs.push(("system".to_string(), think::render(p, search_note.as_deref())));
+    } else if let Some(n) = &search_note {
+        prompt_pairs.push(("system".to_string(), n.clone()));
+    }
+    for (r, c) in pairs.drain(..) {
+        prompt_pairs.push((r, c));
+    }
+
+    // 4. pre-trim by characters, then hard-clamp oversized single messages
+    //    (e.g. OpenCode 12k-token system/tool prompts) using a conservative
+    //    code/JSON ratio (~2.8 chars/token) so prefill fits in n_ctx.
+    let char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    let msgs_json: Vec<Value> = prompt_pairs
+        .iter()
+        .map(|(r, c)| json!({"role": r, "content": c}))
+        .collect();
+    let (kept, dropped) = pretrim(&msgs_json, char_budget);
+    let raw_pairs: Vec<(String, String)> = kept
+        .iter()
+        .map(|m| {
+            (
+                m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string(),
+                text_of(m.get("content").unwrap_or(&Value::Null)),
+            )
+        })
+        .collect();
+    let final_pairs = fit_pairs_to_budget(raw_pairs, char_budget);
+    if dropped > 0 {
+        log::info!("ctx: dropped {dropped} old messages");
+    }
+
+    let temp = req.temperature.unwrap_or(0.7);
+    let top_p = req.top_p.unwrap_or(0.95);
+    let top_k = req.top_k.unwrap_or(40);
+    let seed = req.seed.unwrap_or_else(|| now_secs() as u32);
+    let max_tokens = if req.max_tokens.is_none() && !req.stream {
+        // Non-streaming HTTP clients (e.g. 9router) commonly timeout at 60s.
+        bud.output_tokens.min(384)
+    } else {
+        bud.output_tokens
+    };
+    let raw_think_model = mode == "model";
+
+    let id = format!("chatcmpl-{}", now_secs());
+    let created = now_secs();
+    let model = req.model.clone().unwrap_or_else(|| app.cfg.model_id.clone());
+
+    let available = model_dir(&app).map(|d| list_gguf_files(&d)).unwrap_or_default();
+    let combo_plan = match resolve_combo_plan(&available, &req.combo, &req.model, &req.combiner) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let single_switch = if combo_plan.is_none() {
+        req.model.as_deref().and_then(|m| resolve_model_path(&app, m))
+    } else {
+        None
+    };
+    let hold_result = req.hold_result || combo_plan.is_some();
+    let unload_after = req.unload_after;
+    let _auto_switch_flag = req.auto_switch;
+
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let plan_json = think_plan.as_ref().map(think::as_json);
+    let emit_stream_tokens = stream && !hold_result;
+    let combo_meta = Arc::new(Mutex::new(None::<Value>));
+    let head = ChatHead {
+        id: id.clone(),
+        created,
+        model: model.clone(),
+    };
+
+    if stream {
+        let head2 = head.clone();
+        let combo_meta_task = combo_meta.clone();
+        let combo_meta_in = combo_meta.clone();
+        let combo_plan_task = combo_plan.clone();
+        let single_switch_task = single_switch.clone();
+        let head_task = head.clone();
+        let sink_tx = tx.clone();
+        let sink_tx_task = tx.clone();
+        let cancel_task = cancel.clone();
+        let app_task = app.clone();
+        let app_block = app.clone();
+        // prepend a meta event so the UI can show the plan before tokens
+        let plan_json2 = plan_json.clone();
+        let search_json2 = search_json.clone();
+        let first = {
+            let mut v = json!({
+                "id": head2.id,
+                "object": "chat.completion.chunk",
+                "created": head2.created,
+                "model": head2.model,
+                "choices": [{"index":0,"delta":{},"finish_reason":null}],
+            });
+            if let Some(p) = &plan_json2 {
+                v["android_ai"] = json!({"think": p});
+            }
+            if let Some(s) = &search_json2 {
+                v["android_ai"]["search"] = s.clone();
+            }
+            if hold_result {
+                v["android_ai"]["held"] = json!(true);
+            }
+            if let Some(cp) = &combo_plan {
+                let names: Vec<String> = cp
+                    .drafts
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                v["android_ai"]["combo"] = json!({"phase": "starting", "models": names});
+            }
+            Bytes::from(format!("data: {}\n\n", v))
+        };
+        let cancel_drop = CancelOnDrop::new(cancel.clone());
+        let head_body = head2.clone();
+        // Queue + generation run in the background; the SSE body starts right
+        // away and heartbeats every 8s, so proxies (9router/OpenCode, 60s
+        // header timeout) never see an idle connection while queued/working.
+        tokio::spawn(async move {
+            let permit = match acquire_slot(
+                &app_task.queue,
+                &cancel_task,
+                std::time::Duration::from_secs(600),
+            )
+            .await
+            {
+                Some(p) => p,
+                None => {
+                    if cancel_task.load(Ordering::SeqCst) == 0 {
+                        let v = json!({
+                            "error": {"message": "engine busy; queue wait timed out", "type": "busy"}
+                        });
+                        let _ = sink_tx.send(Bytes::from(format!("data: {v}\n\n"))).await;
+                        let _ = sink_tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    }
+                    return;
+                }
+            };
+            app_task.busy.store(true, Ordering::SeqCst);
+            let busy_guard = BusyGuard(app_task.clone());
+            let cancel_block = cancel_task.clone();
+            let gen = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _busy = busy_guard;
+                let res = if let Some(cp) = combo_plan_task {
+                    let (out, meta) = run_combo(
+                        &app_block,
+                        cp,
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        true,
+                        head_task.clone(),
+                        sink_tx_task.clone(),
+                        cancel_block.clone(),
+                        unload_after,
+                    )?;
+                    *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+                    Ok(out)
+                } else {
+                    let r = run_generation(
+                        &app_block,
+                        single_switch_task.as_deref(),
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        emit_stream_tokens,
+                        head_task.clone(),
+                        sink_tx_task.clone(),
+                        cancel_block.clone(),
+                        unload_after,
+                    );
+                    if let Ok(ref out) = r {
+                        if hold_result {
+                            emit_held_sse(&sink_tx_task, &head_task, out);
+                            *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+                                "held": true,
+                                "mode": "single_hold",
+                                "ram_guard": {
+                                    "mem_available_mb": mem_available_mb(),
+                                    "peak_models_loaded": 1,
+                                }
+                            }));
+                        }
+                    }
+                    r
+                };
+                if let Err(ref e) = res {
+                    if cancel_block.load(Ordering::SeqCst) == 0 {
+                        log::error!("generate: {e}");
+                    }
+                }
+                res
+            });
+            let res = gen.await;
+            if cancel_task.load(Ordering::SeqCst) != 0 {
+                return;
+            }
+            let msg = match res {
+                Ok(Ok(out)) => {
+                    let mut v = json!({
+                        "id": head2.id,
+                        "object": "chat.completion.chunk",
+                        "created": head2.created,
+                        "model": head2.model,
+                        "choices": [{"index":0,"delta":{},"finish_reason": out.finish.clone()}],
+                        "android_ai": {
+                            "tokens": out.tokens,
+                            "gen_ms": out.gen_ms,
+                            "n_past": out.n_past,
+                            "n_ctx": out.n_ctx,
+                            "prompt_tokens": out.prompt_tokens,
+                            "reused_tokens": out.reused_tokens,
+                            "dropped": out.dropped,
+                        }
+                    });
+                    if raw_think_model {
+                        v["android_ai"]["thinking"] = json!("model");
+                    }
+                    if let Some(cm) = combo_meta_task.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                        v["android_ai"]["combo"] = cm;
+                        v["android_ai"]["held"] = json!(true);
+                    }
+                    Bytes::from(format!("data: {v}\n\n"))
+                }
+                Ok(Err(e)) => {
+                    let v = json!({"error": {"message": e, "type": "engine_error"}});
+                    Bytes::from(format!("data: {v}\n\n"))
+                }
+                Err(e) => {
+                    let v = json!({"error": {"message": e.to_string(), "type": "internal_error"}});
+                    Bytes::from(format!("data: {v}\n\n"))
+                }
+            };
+            let _ = sink_tx.send(msg).await;
+            let _ = sink_tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+        });
+        let body = Body::from_stream(
+            async_stream::stream! {
+                // dropped when the client goes away -> flips the cancel flag
+                let mut _cancel = cancel_drop;
+                yield Ok::<_, std::convert::Infallible>(first);
+                let mut rx = rx;
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(8));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            let hb = json!({
+                                "id": head_body.id,
+                                "object": "chat.completion.chunk",
+                                "created": head_body.created,
+                                "model": head_body.model,
+                                "choices": [{"index":0,"delta":{},"finish_reason":null}],
+                            });
+                            yield Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {hb}\n\n")));
+                        }
+                        b = rx.recv() => match b {
+                            Some(b) => yield Ok(b),
+                            None => break,
+                        },
+                    }
+                }
+                _cancel.disarm();
+            }
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream; charset=utf-8")
+            .header("cache-control", "no-cache")
+            .header("connection", "keep-alive")
+            .header("x-accel-buffering", "no")
+            .body(body)
+            .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "stream").into_response())
+    } else {
+        let (permit, busy_guard) = early_permit.expect("non-stream permit");
+        let app2 = app.clone();
+        let combo_meta_task = combo_meta.clone();
+        let sink_tx = tx.clone();
+        let head_task = head.clone();
+        let cancel_task = cancel.clone();
+        let gen = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _busy = busy_guard;
+            let res = if let Some(cp) = combo_plan {
+                let (out, meta) = run_combo(
+                    &app2,
+                    cp,
+                    final_pairs,
+                    max_tokens,
+                    temp,
+                    top_k,
+                    top_p,
+                    seed,
+                    raw_think_model,
+                    false,
+                    head_task,
+                    sink_tx,
+                    cancel_task,
+                    unload_after,
+                )?;
+                *combo_meta_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+                Ok(out)
+            } else {
+                run_generation(
+                    &app2,
+                    single_switch.as_deref(),
+                    final_pairs,
+                    max_tokens,
+                    temp,
+                    top_k,
+                    top_p,
+                    seed,
+                    raw_think_model,
+                    false,
+                    head_task,
+                    sink_tx,
+                    cancel_task,
+                    unload_after,
+                )
+            };
+            if let Err(ref e) = res {
+                log::error!("generate: {e}");
+            }
+            res
+        });
+        // Cancel the blocking generation if the non-streaming client disconnects
+        // or times out, otherwise `busy` stays stuck true until it finishes.
+        let mut cancel_drop = CancelOnDrop::new(cancel.clone());
+        drop(rx);
+        let res = gen.await;
+        cancel_drop.disarm();
+        match res {
+            Ok(Ok(out)) => {
+                let mut v = json!({
+                    "id": id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": out.answer,
+                        },
+                        "finish_reason": out.finish,
+                    }],
+                    "usage": {
+                        "prompt_tokens": out.prompt_tokens,
+                        "completion_tokens": out.tokens,
+                        "total_tokens": out.prompt_tokens + out.tokens,
+                    },
+                    "android_ai": {
+                        "gen_ms": out.gen_ms,
+                        "n_past": out.n_past,
+                        "n_ctx": out.n_ctx,
+                        "reused_tokens": out.reused_tokens,
+                        "dropped": out.dropped,
+                    }
+                });
+                if !out.reasoning.is_empty() {
+                    v["choices"][0]["message"]["reasoning_content"] = json!(out.reasoning);
+                }
+                if let Some(p) = &plan_json {
+                    v["android_ai"]["think"] = p.clone();
+                }
+                if let Some(s) = &search_json {
+                    v["android_ai"]["search"] = s.clone();
+                }
+                if let Some(cm) = combo_meta.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    v["android_ai"]["combo"] = cm;
+                    v["android_ai"]["held"] = json!(true);
+                }
+                Json(v).into_response()
+            }
+            Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+}
+
+fn default_system(mode: &str) -> String {
+    let mut s = String::from(
+        "You are a local assistant running on a phone. Be useful and concise. Never claim you \
+         accessed the network unless a search block is present. Answer in the user's language.",
+    );
+    if mode == "local" {
+        s.push_str(
+            "\nA scratchpad block was produced locally from the user's text. Follow it: it names \
+             the intent, the constraints, and the plan. Do not repeat the scratchpad verbatim.",
+        );
+    }
+    if mode == "model" {
+        s.push_str(
+            "\nThink inside </think> first (short: 3-6 bullet lines), then answer after the closing tag.",
+        );
+    }
+    s
+}
+
+#[derive(Clone)]
+struct ChatHead {
+    id: String,
+    created: u64,
+    model: String,
+}
+
+pub struct GenOut {
+    pub answer: String,
+    pub reasoning: String,
+    pub tokens: u32,
+    pub gen_ms: u64,
+    pub n_past: u32,
+    pub n_ctx: u32,
+    pub prompt_tokens: u32,
+    pub reused_tokens: u32,
+    pub dropped: usize,
+    pub finish: String,
+}
+
+/// Holds the think-block state machine and the SSE sender. Lives on the
+/// blocking thread for the whole generation, so `RefCell`/`Cell` are safe.
+pub struct Sink {
+    tx: Option<mpsc::Sender<Bytes>>,
+    /// Flipped when the SSE channel dies (client pressed Stop / closed the
+    /// app). Without this the generation kept decoding up to `max_tokens` with
+    /// nobody reading, holding the engine mutex and `busy` for minutes.
+    cancel: Arc<AtomicI32>,
+    head: ChatHead,
+    split: RefCell<Split>,
+    answer: RefCell<String>,
+    reasoning: RefCell<String>,
+    tokens: Cell<u32>,
+}
+
+#[derive(Default)]
+struct Split {
+    state: SplitState,
+    buf: String,
+}
+
+#[derive(Default, PartialEq)]
+enum SplitState {
+    #[default]
+    Undecided,
+    Reasoning,
+    Normal,
+}
+
+const OPEN: &str = "<think>";
+const CLOSE: &str = "</think>";
+
+impl Sink {
+    fn new(tx: Option<mpsc::Sender<Bytes>>, head: ChatHead, cancel: Arc<AtomicI32>) -> Self {
+        Sink {
+            tx,
+            cancel,
+            head,
+            split: RefCell::new(Split::default()),
+            answer: RefCell::new(String::new()),
+            reasoning: RefCell::new(String::new()),
+            tokens: Cell::new(0),
+        }
+    }
+
+    fn push(&self, piece: &str) {
+        self.tokens.set(self.tokens.get() + 1);
+        let mut sp = self.split.borrow_mut();
+        match sp.state {
+            SplitState::Undecided => {
+                sp.buf.push_str(piece);
+                // The tag arrives in pieces ("<", "think", ">"), so we can only
+                // decide once the buffer is either a full prefix of OPEN or
+                // clearly not one.
+                let trimmed = sp.buf.trim_start();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if trimmed.starts_with(OPEN) {
+                    let rest = trimmed[OPEN.len()..].to_string();
+                    sp.buf.clear();
+                    sp.state = SplitState::Reasoning;
+                    if !rest.is_empty() {
+                        self.emit_reasoning(&rest);
+                    }
+                } else if OPEN.starts_with(trimmed) {
+                    // still could become the opening tag; wait
+                } else {
+                    let out = sp.buf.clone();
+                    sp.buf.clear();
+                    sp.state = SplitState::Normal;
+                    self.emit_content(&out);
+                }
+            }
+            SplitState::Reasoning => {
+                sp.buf.push_str(piece);
+                if let Some(pos) = sp.buf.find(CLOSE) {
+                    let reason = sp.buf[..pos].to_string();
+                    let rest = sp.buf[pos + CLOSE.len()..].to_string();
+                    sp.buf.clear();
+                    sp.state = SplitState::Normal;
+                    if !reason.is_empty() {
+                        self.emit_reasoning(&reason);
+                    }
+                    if !rest.is_empty() {
+                        self.emit_content(&rest);
+                    }
+                } else {
+                    // keep a tail so a CLOSE tag split across pieces is not
+                    // emitted as reasoning text; the cut must land on a char
+                    // boundary or `&sp.buf[cut..]` panics on multi-byte text
+                    let keep = CLOSE.len().min(sp.buf.len());
+                    let mut cut = sp.buf.len() - keep;
+                    while cut > 0 && !sp.buf.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    if cut > 0 {
+                        let tail = sp.buf[cut..].to_string();
+                        if !CLOSE.starts_with(&tail) {
+                            let out = sp.buf[..cut].to_string();
+                            sp.buf = tail;
+                            self.emit_reasoning(&out);
+                        }
+                    }
+                }
+            }
+            SplitState::Normal => {
+                self.emit_content(piece);
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let mut sp = self.split.borrow_mut();
+        let left = std::mem::take(&mut sp.buf);
+        if left.is_empty() {
+            return;
+        }
+        match sp.state {
+            SplitState::Reasoning => self.emit_reasoning(&left),
+            _ => self.emit_content(&left),
+        }
+    }
+
+    fn emit_content(&self, s: &str) {
+        self.answer.borrow_mut().push_str(s);
+        self.delta("content", s);
+    }
+
+    fn emit_reasoning(&self, s: &str) {
+        self.reasoning.borrow_mut().push_str(s);
+        self.delta("reasoning_content", s);
+    }
+
+    fn delta(&self, field: &str, s: &str) {
+        let Some(tx) = &self.tx else { return };
+        let delta = if field == "content" {
+            json!({"content": s})
+        } else {
+            json!({"reasoning_content": s})
+        };
+        let v = json!({
+            "id": self.head.id,
+            "object": "chat.completion.chunk",
+            "created": self.head.created,
+            "model": self.head.model,
+            "choices": [{"index":0,"delta":delta,"finish_reason":null}],
+        });
+        let chunk = Bytes::from(format!("data: {}\n\n", v));
+        // try_send: a full channel means the reader is behind, not gone, so
+        // wait for room; a *closed* channel means the client left, so flip the
+        // cancel flag the generator polls before every token.
+        if tx.blocking_send(chunk).is_err() {
+            log::warn!("sse channel closed; cancelling generation");
+            self.cancel.store(1, Ordering::SeqCst);
+        }
+    }
+}
+
+unsafe extern "C" fn on_piece(piece: *const c_char, ud: *mut c_void) {
+    if piece.is_null() || ud.is_null() {
+        return;
+    }
+    let sink = &*(ud as *const Sink);
+    let Ok(s) = CStr::from_ptr(piece).to_str() else {
+        return;
+    };
+    sink.push(s);
+}
+
+fn emit_combo_phase(tx: &mpsc::Sender<Bytes>, head: &ChatHead, phase: &str, model: &str, idx: usize, total: usize) {
+    let v = json!({
+        "id": head.id,
+        "object": "chat.completion.chunk",
+        "created": head.created,
+        "model": head.model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+        "android_ai": {
+            "held": true,
+            "combo": {
+                "phase": phase,
+                "model": model,
+                "index": idx,
+                "total": total,
+            }
+        }
+    });
+    let _ = tx.blocking_send(Bytes::from(format!("data: {v}\n\n")));
+}
+
+fn emit_held_sse(tx: &mpsc::Sender<Bytes>, head: &ChatHead, out: &GenOut) {
+    let mut delta = serde_json::Map::new();
+    if !out.reasoning.is_empty() {
+        delta.insert("reasoning_content".into(), json!(out.reasoning));
+    }
+    delta.insert("content".into(), json!(out.answer));
+    let v = json!({
+        "id": head.id,
+        "object": "chat.completion.chunk",
+        "created": head.created,
+        "model": head.model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+    });
+    let _ = tx.blocking_send(Bytes::from(format!("data: {v}\n\n")));
+}
+
+/// Sequential combo pipeline: strictly ONE model in RAM at any instant.
+/// Unloads the previous model before loading the next, holds every draft
+/// result before emitting anything, then synthesizes with the combiner model.
+#[allow(clippy::too_many_arguments)]
+fn run_combo(
+    app: &App,
+    plan: ComboPlan,
+    pairs: Vec<(String, String)>,
+    max_tokens: u32,
+    temp: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u32,
+    raw_think_model: bool,
+    stream: bool,
+    head: ChatHead,
+    tx: mpsc::Sender<Bytes>,
+    cancel: Arc<AtomicI32>,
+    unload_after: bool,
+) -> Result<(GenOut, Value), String> {
+    let total_steps = plan.drafts.len() + usize::from(plan.combiner.is_some());
+    // Phone CPU runs every pass sequentially; cap drafts (only feed the
+    // synthesizer) and the final synthesis so a combo finishes in minutes.
+    let draft_max = max_tokens.min(256);
+    let combine_max = max_tokens.min(512);
+    let mut records: Vec<DraftRecord> = Vec::with_capacity(plan.drafts.len());
+    let mut last_out: Option<GenOut> = None;
+
+    for (i, path) in plan.drafts.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) != 0 {
+            return Err("cancelled".into());
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into());
+        if stream {
+            emit_combo_phase(&tx, &head, "switching", &name, i + 1, total_steps);
+        }
+        let load_ms = {
+            let mut engine = app.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
+            switch_engine_if_needed(&mut engine, path, app.cfg.n_ctx, app.cfg.n_threads)?
+        };
+        if stream {
+            emit_combo_phase(&tx, &head, "drafting", &name, i + 1, total_steps);
+        }
+        let out = run_generation(
+            app,
+            None,
+            pairs.clone(),
+            draft_max,
+            temp,
+            top_k,
+            top_p,
+            seed.wrapping_add(i as u32),
+            raw_think_model,
+            false, // HOLD draft: never emit intermediate tokens
+            head.clone(),
+            tx.clone(),
+            cancel.clone(),
+            false,
+        )?;
+        records.push(DraftRecord {
+            model: name.clone(),
+            tokens: out.tokens,
+            gen_ms: out.gen_ms,
+            load_ms,
+            finish: out.finish.clone(),
+            answer_chars: out.answer.len(),
+            answer: out.answer.clone(),
+            reasoning: out.reasoning.clone(),
+        });
+        last_out = Some(out);
+        if stream {
+            emit_combo_phase(&tx, &head, "held", &name, i + 1, total_steps);
+        }
+    }
+
+    let (final_out, combiner_name, mode) = if let Some(combiner_path) = &plan.combiner {
+        if cancel.load(Ordering::SeqCst) != 0 {
+            return Err("cancelled".into());
+        }
+        let cname = combiner_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "combiner".into());
+        if stream {
+            emit_combo_phase(&tx, &head, "switching", &cname, total_steps, total_steps);
+        }
+        {
+            let mut engine = app.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
+            switch_engine_if_needed(&mut engine, combiner_path, app.cfg.n_ctx, app.cfg.n_threads)?;
+        }
+        if stream {
+            emit_combo_phase(&tx, &head, "combining", &cname, total_steps, total_steps);
+        }
+        let combine_pairs = build_combine_prompt(&pairs, &records);
+        let out = run_generation(
+            app,
+            None,
+            combine_pairs,
+            combine_max,
+            temp.min(0.4), // lower temp for faithful code synthesis
+            top_k,
+            top_p,
+            seed.wrapping_add(99),
+            raw_think_model,
+            false, // hold until synthesis completes
+            head.clone(),
+            tx.clone(),
+            cancel.clone(),
+            unload_after,
+        )?;
+        (out, Some(cname), "combo")
+    } else {
+        let out = last_out.ok_or_else(|| "combo produced no output".to_string())?;
+        if unload_after {
+            if let Ok(mut engine) = app.engine.lock() {
+                engine.unload();
+            }
+        }
+        (out, None, "single_hold")
+    };
+
+    if stream {
+        emit_held_sse(&tx, &head, &final_out);
+    }
+    let meta = json!({
+        "mode": mode,
+        "held": true,
+        "combiner": combiner_name,
+        "drafts": records,
+        "ram_guard": {
+            "mem_available_mb": mem_available_mb(),
+            "peak_models_loaded": 1,
+            "unloaded_after": unload_after,
+        }
+    });
+    Ok((final_out, meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generation(
+    app: &App,
+    switch_to: Option<&std::path::Path>,
+    pairs: Vec<(String, String)>,
+    max_tokens: u32,
+    temp: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u32,
+    raw_think_model: bool,
+    stream: bool,
+    head: ChatHead,
+    tx: mpsc::Sender<Bytes>,
+    cancel: Arc<AtomicI32>,
+    unload_after: bool,
+) -> Result<GenOut, String> {
+    let t0 = std::time::Instant::now();
+    let mut engine = app.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
+    if let Some(path) = switch_to {
+        switch_engine_if_needed(&mut engine, path, app.cfg.n_ctx, app.cfg.n_threads)?;
+    } else if !engine.is_loaded() {
+        engine.load()?;
+    }
+    engine.reset();
+    let prompt = build_prompt(&engine, &pairs, raw_think_model)?;
+    let prompt_tokens = engine.feed_cancel(&prompt, true, cancel_ptr(&cancel))? as u32;
+
+    let sink = Sink::new(if stream { Some(tx) } else { None }, head, cancel.clone());
+    let produced = {
+        let raw = engine.raw()?;
+        crate::engine::generate(
+            raw,
+            max_tokens as i32,
+            temp,
+            top_k,
+            top_p,
+            seed,
+            cancel_ptr(&cancel),
+            Some(on_piece),
+            &sink as *const Sink as *mut c_void,
+        )?
+    };
+    sink.flush();
+    let gen_ms = t0.elapsed().as_millis() as u64;
+    log::debug!("gen done: tokens={produced} cancel={} ms={gen_ms}", cancel.load(Ordering::SeqCst));
+    let n_past = engine.raw().map(|r| r.n_past()).unwrap_or(0) as u32;
+    let n_ctx = engine.n_ctx;
+    if unload_after {
+        log::info!("ram-guard: unload_after releasing {}", engine.model_id);
+        engine.unload();
+    }
+    let finish = if produced as u32 >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    };
+    let answer = sink.answer.borrow().clone();
+    let reasoning = sink.reasoning.borrow().clone();
+    Ok(GenOut {
+        answer,
+        reasoning,
+        tokens: produced as u32,
+        gen_ms,
+        n_past,
+        n_ctx,
+        prompt_tokens,
+        reused_tokens: 0,
+        dropped: 0,
+        finish: finish.to_string(),
+    })
+}
+
+fn build_prompt(engine: &Engine, pairs: &[(String, String)], _raw_think: bool) -> Result<String, String> {
+    engine.chat_prompt(pairs, true)
+}
+
+#[derive(Deserialize)]
+struct CompletionReq {
+    #[serde(default)]
+    prompt: Value,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: bool,
+}
+
+async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<CompletionReq>) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let prompt = match &req.prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    if prompt.is_empty() {
+        return (StatusCode::BAD_REQUEST, "prompt empty").into_response();
+    }
+    // reuse chat path with a single user turn, no template tricks
+    let msgs = vec![Msg {
+        role: "user".into(),
+        content: Value::String(prompt),
+    }];
+    let chat_req = ChatReq {
+        model: None,
+        messages: msgs,
+        stream: req.stream,
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: None,
+        think: Some(Value::String("none".into())),
+        web: false,
+        seed: None,
+        combo: None,
+        combiner: None,
+        hold_result: false,
+        auto_switch: false,
+        unload_after: false,
+    };
+    chat(State(app), headers, Json(chat_req)).await
+}
+
+#[derive(Deserialize)]
+struct ThinkReq {
+    #[serde(default)]
+    prompt: Value,
+    #[serde(default)]
+    messages: Vec<Msg>,
+}
+
+async fn think_only(Json(req): Json<ThinkReq>) -> Response {
+    let text = if !req.messages.is_empty() {
+        req.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| text_of(&m.content))
+            .unwrap_or_default()
+    } else {
+        text_of(&req.prompt)
+    };
+    if text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "prompt empty").into_response();
+    }
+    let p = think::plan(&text, false);
+    Json(think::as_json(&p)).into_response()
+}
+
+/// Patch for `engine::generate` to keep `AtomicI32` cancel pointer.
+pub fn cancel_ptr(a: &AtomicI32) -> *mut i32 {
+    a as *const AtomicI32 as *mut i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head() -> ChatHead {
+        ChatHead { id: "t".into(), created: 0, model: "m".into() }
+    }
+
+    fn run(pieces: &[&str]) -> (String, String) {
+        let s = Sink::new(None, head(), Arc::new(AtomicI32::new(0)));
+        for p in pieces {
+            s.push(p);
+        }
+        s.flush();
+        let a = s.answer.borrow().clone();
+        let r = s.reasoning.borrow().clone();
+        (a, r)
+    }
+
+    #[test]
+    fn splits_think_block_arriving_in_pieces() {
+        // this is exactly how the Qwen tokenizer emits the tag
+        let (a, r) = run(&["<", "think", ">", "hmm", " a", "<", "/think", ">", "answer"]);
+        assert_eq!(r, "hmm a");
+        assert_eq!(a, "answer");
+    }
+
+    #[test]
+    fn multibyte_reasoning_does_not_panic() {
+        // regression: the tail-cut in SplitState::Reasoning sliced `buf` at
+        // byte offsets and panicked ("start byte index 2 is not a char
+        // boundary") on a multi-byte char. panic = "abort" killed the process,
+        // which on the phone looked like "reply shown, then chat is stuck".
+        let (a, r) = run(&["<", "think", ">", "—", "ok", "\u{1F600}", "<", "/think", ">", "done"]);
+        assert_eq!(r, "—ok\u{1F600}");
+        assert_eq!(a, "done");
+    }
+
+    #[test]
+    fn plain_answer_is_content_only() {
+        let (a, r) = run(&["hello", " world"]);
+        assert_eq!(a, "hello world");
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn leading_space_then_tag() {
+        let (a, r) = run(&["\n", "<think>", "x", "</think>", "\nOK"]);
+        assert_eq!(r, "x");
+        assert_eq!(a, "\nOK");
+    }
+
+    #[test]
+    fn unterminated_think_still_flushes_as_reasoning() {
+        let (a, r) = run(&["<think>", "partial"]);
+        assert_eq!(r, "partial");
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn combo_plan_resolves_explicit_and_auto() {
+        let avail = vec![
+            PathBuf::from("/models/a.gguf"),
+            PathBuf::from("/models/b.gguf"),
+            PathBuf::from("/models/c.gguf"),
+        ];
+        // model="combo" auto-picks all (capped at 3) and uses last as combiner
+        let p = resolve_combo_plan(&avail, &None, &Some("combo".into()), &None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.drafts.len(), 3);
+        assert_eq!(p.combiner.as_ref().unwrap(), &PathBuf::from("/models/c.gguf"));
+
+        // explicit array + custom combiner
+        let p2 = resolve_combo_plan(
+            &avail,
+            &Some(json!(["a.gguf", "b.gguf"])),
+            &None,
+            &Some("c.gguf".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p2.drafts, vec![PathBuf::from("/models/a.gguf"), PathBuf::from("/models/b.gguf")]);
+        assert_eq!(p2.combiner.as_ref().unwrap(), &PathBuf::from("/models/c.gguf"));
+
+        // single model fallback: still holds, no combiner
+        let one = vec![PathBuf::from("/models/only.gguf")];
+        let p3 = resolve_combo_plan(&one, &Some(json!(true)), &None, &None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p3.drafts.len(), 1);
+        assert!(p3.combiner.is_none());
+
+        // missing model errors cleanly
+        assert!(resolve_combo_plan(&avail, &Some(json!(["missing.gguf"])), &None, &None).is_err());
+    }
+
+    #[test]
+    fn combine_prompt_keeps_system_user_and_all_drafts() {
+        let base = vec![
+            ("system".to_string(), "Be concise.".to_string()),
+            ("user".to_string(), "Fix off-by-one in binary search".to_string()),
+        ];
+        let drafts = vec![
+            DraftRecord {
+                model: "a.gguf".into(),
+                tokens: 10,
+                gen_ms: 100,
+                load_ms: 500,
+                finish: "stop".into(),
+                answer_chars: 12,
+                answer: "use lo <= hi".into(),
+                reasoning: String::new(),
+            },
+            DraftRecord {
+                model: "b.gguf".into(),
+                tokens: 12,
+                gen_ms: 120,
+                load_ms: 600,
+                finish: "stop".into(),
+                answer_chars: 0,
+                answer: String::new(),
+                reasoning: "mid = lo + (hi - lo) / 2".into(),
+            },
+        ];
+        let out = build_combine_prompt(&base, &drafts);
+        assert_eq!(out[0], ("system".into(), "Be concise.".into()));
+        let u = &out[1].1;
+        assert!(u.contains("Fix off-by-one in binary search"));
+        assert!(u.contains("[Draft 1 — a.gguf]"));
+        assert!(u.contains("use lo <= hi"));
+        assert!(u.contains("[Draft 2 — b.gguf]"));
+        assert!(u.contains("mid = lo + (hi - lo) / 2"));
+    }
+
+    #[test]
+    fn list_gguf_files_filters_and_sorts() {
+        let dir = std::env::temp_dir().join("android_ai_gguf_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("z.gguf"), b"1").unwrap();
+        std::fs::write(dir.join("a.GGUF"), b"1").unwrap();
+        std::fs::write(dir.join("ignore.part"), b"1").unwrap();
+        let list = list_gguf_files(&dir);
+        let names: Vec<String> = list
+            .iter()
+            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, vec!["a.GGUF", "z.gguf"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fit_pairs_clamps_oversized_opencode_prompt_utf8_safe() {
+        let pairs = vec![
+            ("system".to_string(), "sys ".repeat(4000)),
+            ("user".to_string(), format!("{}akhir🙂", "u".repeat(5000))),
+        ];
+        let out = fit_pairs_to_budget(pairs, 2000);
+        let total: usize = out.iter().map(|(_, c)| c.len()).sum();
+        assert!(total <= 2100);
+        assert!(out.last().unwrap().1.ends_with("akhir🙂"));
+    }
+}
