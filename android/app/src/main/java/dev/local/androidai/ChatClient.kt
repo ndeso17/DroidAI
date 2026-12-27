@@ -201,6 +201,7 @@ object ChatClient {
     fun postJson(port: Int, path: String, body: String): JSONObject? = runCatching {
         val req = Request.Builder()
             .url("http://127.0.0.1:$port$path")
+            .withAuth()
             .post(body.toRequestBody(json))
             .build()
         http.newCall(req).execute().use { r ->

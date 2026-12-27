@@ -66,7 +66,8 @@ fn init_logging() {
 /// for a tailscale/cloudflare tunnel or another device on the LAN); false keeps
 /// the default loopback-only 127.0.0.1. `ctx`/`threads` <= 0 mean auto-detect
 /// from the device RAM (the Hardware Configuration sliders override them).
-/// Non-empty `apiKey` enables Bearer auth on `/health` and `/v1/*`.
+/// Non-empty `apiKey` enables Bearer auth on every API route (the web UI
+/// shell at `/` stays public; it holds no data and asks for the key).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_local_androidai_RustBridge_startEngine<'local>(
     mut env: EnvUnowned<'local>,
@@ -119,6 +120,7 @@ pub extern "system" fn Java_dev_local_androidai_RustBridge_startEngine<'local>(
         let stop_thread = stop.clone();
         let cfg = Config {
             model_path: model.clone(),
+            model_dirs: model_dirs(),
             model_id: "local".into(),
             n_ctx,
             n_threads,

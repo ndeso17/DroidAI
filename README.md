@@ -75,8 +75,9 @@ env -u CC_aarch64_linux_android -u CXX_aarch64_linux_android \
 ./target/release/android-ai --model /path/to/model.gguf
 ```
 
-Tests: `cargo test --release` (12 unit tests: think-block splitting, multi-byte
-UTF-8 handling in the stream splitter, context budget, search parsing).
+Tests: `cargo test --release` (18 unit tests: think-block splitting, multi-byte
+UTF-8 handling in the stream splitter, context budget, search parsing, API-key
+auth, and `/api/load` path validation).
 
 ## Put a model on the phone
 
@@ -107,6 +108,13 @@ curl -N -X POST http://127.0.0.1:30128/v1/chat/completions \
 ```
 
 Request fields beyond OpenAI's: `think: "local" | "model" | "none"`, `web: true`.
+
+When an API key is set (the Android app always generates one), **every** API
+route requires `Authorization: Bearer <key>` — including `/api/load`,
+`/api/unload`, `/api/state`, `/api/search` and `/api/logs`. Only the web UI
+shell at `/` is public, and it asks for the key. `/api/load` additionally only
+accepts a `.gguf` file inside a known model directory, and clamps `ctx` /
+`threads` to sane ranges.
 
 ### Behaviour worth knowing
 

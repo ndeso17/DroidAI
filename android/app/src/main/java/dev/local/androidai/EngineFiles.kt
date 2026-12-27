@@ -1,32 +1,55 @@
 package dev.local.androidai
 
 import android.content.Context
+import android.os.Build
+import android.os.Environment
 import java.io.File
 
 /**
- * Locates the `.gguf` model. Scoped storage means the app can only read its
- * own external files dir without a permission prompt, so that is the place
- * `build-android.sh` tells you to push the model to. `/sdcard/Download` and
- * `/sdcard/AI` are still checked last, in case a device grants access.
+ * Locates `.gguf` models. Downloads and imports live in the app's own
+ * external files dir (the only path scoped storage lets the app read with
+ * no permission). Models the user already keeps in shared folders such as
+ * `/sdcard/AI` or `/sdcard/Download` are picked up too, but reading those
+ * needs the all-files-access grant (Settings → Folder AI in the Models
+ * tab); without it `listFiles` on them simply returns null and they are
+ * skipped. The Rust side already allowlists these same directories for
+ * `/api/load`, so a model found here can be loaded in place, no copy.
  */
 object EngineFiles {
-    /** Where downloads go: the app's own external files dir (scoped storage). */
+    /** Where downloads and imports go: the app's own external files dir. */
     fun modelsDir(ctx: Context): File =
         (ctx.getExternalFilesDir(null) ?: ctx.filesDir).also { it.mkdirs() }
 
-    fun findModel(ctx: Context): File? {
-        val dirs = listOfNotNull(
-            ctx.getExternalFilesDir(null),
-            ctx.filesDir,
-            File("/sdcard/Android/data/${ctx.packageName}/files"),
-            File("/storage/emulated/0/Android/data/${ctx.packageName}/files"),
-            File("/sdcard/Download"),
-            File("/storage/emulated/0/Download"),
-            File("/sdcard/AI"),
-            File("/storage/emulated/0/AI"),
-        ).distinctBy { it.absolutePath }
+    /** Shared folders scanned for models the user downloaded themselves. */
+    fun sharedDirs(): List<File> = listOf(
+        File("/storage/emulated/0/AI"),
+        File("/sdcard/AI"),
+        File("/storage/emulated/0/Download"),
+        File("/sdcard/Download"),
+    ).distinctBy { it.absolutePath }
 
-        for (dir in dirs) {
+    /** Every directory a loadable model may live in, app dir first. */
+    fun allModelDirs(ctx: Context): List<File> =
+        (listOf(modelsDir(ctx), ctx.filesDir) + sharedDirs())
+            .distinctBy { it.absolutePath }
+
+    /** True when the user granted all-files access, so /sdcard/AI is readable. */
+    fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            Environment.isExternalStorageManager()
+
+    /** Resolve a model filename to its file, app dir first, then shared dirs. */
+    fun resolve(ctx: Context, filename: String): File? {
+        if (filename.isBlank() || filename.contains('/') || filename.contains('\\')) return null
+        for (dir in allModelDirs(ctx)) {
+            val f = File(dir, filename)
+            if (f.isFile) return f
+        }
+        return null
+    }
+
+    fun findModel(ctx: Context): File? {
+        for (dir in allModelDirs(ctx)) {
             val best = dir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", ignoreCase = true) }
                 ?.maxByOrNull { it.length() }
             if (best != null) return best

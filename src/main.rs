@@ -121,8 +121,21 @@ fn main() {
     }
     log::info!("usable {usable} MB -> ctx {n_ctx}, threads {n_threads}");
 
+    // `/api/load` may only open .gguf files under the configured model's
+    // directory (or AI_MODEL_DIR when no --model was given).
+    let model_dirs: Vec<PathBuf> = std::env::var("AI_MODEL_DIR")
+        .ok()
+        .map(|d| vec![PathBuf::from(d)])
+        .unwrap_or_else(|| {
+            model
+                .as_ref()
+                .and_then(|m| m.parent().map(|p| p.to_path_buf()))
+                .into_iter()
+                .collect()
+        });
     let cfg = Config {
         model_path: model,
+        model_dirs,
         model_id,
         n_ctx,
         n_threads,

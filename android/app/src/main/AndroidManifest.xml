@@ -10,6 +10,11 @@
          dialog (ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS); without it the
          dialog opens and closes immediately. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Optional, only granted when the user taps "Folder AI" in Models:
+         lets the app read .gguf models the user already keeps in shared
+         folders such as /sdcard/AI instead of copying them into
+         Android/data. Import via the file picker works without it. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
         android:label="android-ai"

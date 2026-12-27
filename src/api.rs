@@ -43,6 +43,10 @@ use crate::think;
 #[derive(Clone)]
 pub struct Config {
     pub model_path: Option<PathBuf>,
+    /// Directories `/api/load` may load a `.gguf` from. Anything outside
+    /// these (plus the configured model's own directory) is rejected, so a
+    /// LAN/tunnel client cannot point the engine at an arbitrary file.
+    pub model_dirs: Vec<PathBuf>,
     pub model_id: String,
     pub n_ctx: u32,
     pub n_threads: u32,
@@ -263,7 +267,10 @@ async fn log_request(
     resp
 }
 
-async fn get_logs(State(app): State<Shared>) -> Response {
+async fn get_logs(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let items: Vec<Value> = app
         .api_logs
         .lock()
@@ -272,7 +279,10 @@ async fn get_logs(State(app): State<Shared>) -> Response {
     Json(json!({ "logs": items })).into_response()
 }
 
-async fn clear_logs(State(app): State<Shared>) -> Response {
+async fn clear_logs(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     if let Ok(mut logs) = app.api_logs.lock() {
         logs.clear();
     }
@@ -293,17 +303,36 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+}
+
+/// Constant-time token comparison: the gateway can be exposed on the LAN or
+/// through a tunnel, so do not leak the key prefix through timing.
+fn token_eq(given: &str, expected: &str) -> bool {
+    let (g, e) = (given.as_bytes(), expected.as_bytes());
+    let mut diff = (g.len() ^ e.len()) as u32;
+    for i in 0..g.len().max(e.len()) {
+        let a = g.get(i).copied().unwrap_or(0) as u32;
+        let b = e.get(i).copied().unwrap_or(0) as u32;
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
     let Some(tok) = &cfg.token else { return true };
     let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    v.strip_prefix("Bearer ").map(|t| t.trim() == tok).unwrap_or(false)
+    v.strip_prefix("Bearer ")
+        .map(|t| token_eq(t.trim(), tok))
+        .unwrap_or(false)
 }
 
 async fn health(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     // try_lock: during generation the engine mutex is held for a long time and
     // a blocking lock here would park a runtime worker thread and stall every
@@ -328,7 +357,7 @@ async fn health(State(app): State<Shared>, headers: HeaderMap) -> Response {
 
 async fn models(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let created = now_secs();
     let mut data = vec![
@@ -371,7 +400,7 @@ async fn model_one(
     AxPath(id): AxPath<String>,
 ) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let known = id == app.cfg.model_id
         || id == "combo"
@@ -388,7 +417,10 @@ async fn model_one(
     .into_response()
 }
 
-async fn state(State(app): State<Shared>) -> Response {
+async fn state(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let Ok(e) = app.engine.try_lock() else {
         // An in-flight generation holds the engine lock. Report the same shape
         // the idle reply has (the UI reads loaded/model_path/n_ctx from here),
@@ -530,6 +562,42 @@ fn meminfo() -> Value {
     Value::Object(map)
 }
 
+/// Resolve a `/api/load` path to a real `.gguf` file inside an allowed model
+/// directory. Canonicalising both sides defeats `..` and symlink escapes;
+/// without this, anyone who can reach the gateway could make llama.cpp open
+/// any file the app process can read.
+fn validate_load_path(cfg: &Config, requested: &std::path::Path) -> Result<PathBuf, String> {
+    let is_gguf = requested
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+    if !is_gguf {
+        return Err("model path must be a .gguf file".into());
+    }
+    let canonical = requested
+        .canonicalize()
+        .map_err(|_| format!("not found: {}", requested.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("not a file: {}", requested.display()));
+    }
+    let mut allowed: Vec<PathBuf> = cfg.model_dirs.clone();
+    if let Some(dir) = cfg.model_path.as_ref().and_then(|p| p.parent()) {
+        allowed.push(dir.to_path_buf());
+    }
+    let inside = allowed.iter().any(|dir| {
+        dir.canonicalize()
+            .map(|d| canonical.starts_with(&d))
+            .unwrap_or(false)
+    });
+    if !inside {
+        return Err(
+            "model path is outside the allowed model directories".into(),
+        );
+    }
+    Ok(canonical)
+}
+
 #[derive(Deserialize)]
 struct LoadReq {
     path: Option<String>,
@@ -537,7 +605,10 @@ struct LoadReq {
     threads: Option<u32>,
 }
 
-async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
+async fn load(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<LoadReq>) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let path = req
         .path
         .map(PathBuf::from)
@@ -545,11 +616,14 @@ async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
     let Some(path) = path else {
         return (StatusCode::BAD_REQUEST, "no model path configured").into_response();
     };
-    if !path.exists() {
-        return (StatusCode::BAD_REQUEST, format!("not found: {}", path.display())).into_response();
-    }
-    let ctx = req.ctx.unwrap_or(app.cfg.n_ctx);
-    let threads = req.threads.unwrap_or(app.cfg.n_threads);
+    let path = match validate_load_path(&app.cfg, &path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    // Clamp caller-supplied sizes: a huge ctx is an easy way to OOM the
+    // foreground service from the LAN.
+    let ctx = req.ctx.unwrap_or(app.cfg.n_ctx).clamp(256, 16_384);
+    let threads = req.threads.unwrap_or(app.cfg.n_threads).clamp(1, 16);
     let id = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -569,7 +643,10 @@ async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
     }
 }
 
-async fn unload(State(app): State<Shared>) -> Response {
+async fn unload(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let app2 = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         app2.engine.lock().unwrap().unload();
@@ -585,7 +662,14 @@ struct SearchQuery {
     pages: Option<usize>,
 }
 
-async fn search(State(app): State<Shared>, Query(p): Query<SearchQuery>) -> Response {
+async fn search(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Query(p): Query<SearchQuery>,
+) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let Some(q) = p.q.filter(|s| !s.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, "missing q").into_response();
     };
@@ -838,7 +922,7 @@ fn fit_pairs_to_budget(mut pairs: Vec<(String, String)>, max_chars: usize) -> Ve
 
 async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<ChatReq>) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     if req.messages.is_empty() {
         return (StatusCode::BAD_REQUEST, "messages empty").into_response();
@@ -1770,7 +1854,7 @@ struct CompletionReq {
 
 async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<CompletionReq>) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let prompt = match &req.prompt {
         Value::String(s) => s.clone(),
@@ -1813,7 +1897,14 @@ struct ThinkReq {
     messages: Vec<Msg>,
 }
 
-async fn think_only(Json(req): Json<ThinkReq>) -> Response {
+async fn think_only(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<ThinkReq>,
+) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let text = if !req.messages.is_empty() {
         req.messages
             .iter()
@@ -1985,6 +2076,59 @@ mod tests {
             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .collect();
         assert_eq!(names, vec!["a.GGUF", "z.gguf"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_cfg(token: Option<&str>, model_dirs: Vec<PathBuf>) -> Config {
+        Config {
+            model_path: None,
+            model_dirs,
+            model_id: "local".into(),
+            n_ctx: 4096,
+            n_threads: 4,
+            token: token.map(|t| t.to_string()),
+            search_pages: 2,
+            search_chars: 2000,
+            rustxng: "http://127.0.0.1:29483".into(),
+        }
+    }
+
+    #[test]
+    fn auth_requires_the_exact_bearer_token() {
+        let cfg = test_cfg(Some("sk-local-secret"), vec![]);
+        let mut h = HeaderMap::new();
+        assert!(!auth_ok(&cfg, &h), "missing header must fail");
+        h.insert("authorization", "Bearer sk-local-secre".parse().unwrap());
+        assert!(!auth_ok(&cfg, &h), "prefix must fail");
+        h.insert("authorization", "Bearer sk-local-secret".parse().unwrap());
+        assert!(auth_ok(&cfg, &h));
+        // No token configured (loopback-only desktop) stays open.
+        assert!(auth_ok(&test_cfg(None, vec![]), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn load_path_must_be_gguf_inside_a_model_dir() {
+        let dir = std::env::temp_dir().join("android_ai_load_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"x").unwrap();
+
+        let cfg = test_cfg(None, vec![dir.clone()]);
+        assert!(validate_load_path(&cfg, &model).is_ok());
+        assert!(validate_load_path(&cfg, &other).is_err(), "non-gguf rejected");
+        assert!(
+            validate_load_path(&cfg, &dir.join("../m.gguf")).is_err(),
+            "missing file rejected"
+        );
+
+        let elsewhere = test_cfg(None, vec![std::env::temp_dir().join("no_such_dir_xyz")]);
+        assert!(
+            validate_load_path(&elsewhere, &model).is_err(),
+            "outside allowed dirs rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

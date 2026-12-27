@@ -193,7 +193,7 @@ fun ApiEndpointsScreen(engine: EngineController, onBack: () -> Unit) {
                 "POST" to "/api/load",
                 "POST" to "/api/unload",
                 "GET" to "/api/state",
-                "POST" to "/api/search",
+                "GET" to "/api/search?q=halo",
             ).forEach { (method, path) ->
                 EndpointRow(
                     method = method,

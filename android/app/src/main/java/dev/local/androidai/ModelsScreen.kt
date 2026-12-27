@@ -1,5 +1,10 @@
 package dev.local.androidai
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +25,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Icon
@@ -31,10 +38,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.CoroutineScope
 
 private enum class ModelFilter(val label: String) {
@@ -56,6 +66,16 @@ fun ModelsTab(
     modifier: Modifier = Modifier,
 ) {
     var filter by remember { mutableStateOf(ModelFilter.All) }
+    val ctx = LocalContext.current
+    // Import: system file picker, no storage permission needed. The picked
+    // .gguf is copied into the app model dir by ModelManager.
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) models.importModel(scope, uri) }
+    val allFilesGranted = EngineFiles.hasAllFilesAccess()
+    // Coming back from the all-files-access settings screen (or the file
+    // picker) rescans, so /sdcard/AI models appear without a manual refresh.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { models.scanDownloaded() }
     // ModelManager mutates plain fields, so read the snapshot state that
     // changes with it: a recomposition is only triggered by a state read.
     val downloaded = models.downloaded.toList()
@@ -138,6 +158,94 @@ fun ModelsTab(
             }
         }
 
+        // Import a .gguf from anywhere, or grant access to shared model
+        // folders (/sdcard/AI, /sdcard/Download) so models already there
+        // load in place without copying into Android/data.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .weight(1f)
+                    .background(AppColors.accent, RoundedCornerShape(10.dp))
+                    .clickable { importLauncher.launch(arrayOf("*/*")) }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.FileUpload, null, tint = androidx.compose.ui.graphics.Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import model", color = androidx.compose.ui.graphics.Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .background(P.bgInput, RoundedCornerShape(10.dp))
+                    .border(1.dp, P.border, RoundedCornerShape(10.dp))
+                    .clickable {
+                        if (allFilesGranted) {
+                            models.scanDownloaded()
+                        } else {
+                            runCatching {
+                                ctx.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        Uri.parse("package:" + ctx.packageName),
+                                    )
+                                )
+                            }.onFailure {
+                                runCatching {
+                                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                                }
+                            }
+                        }
+                    }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.FolderOpen, null, tint = P.textM, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (allFilesGranted) "Pindai folder AI" else "Folder AI (/sdcard/AI)",
+                        color = P.textM, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+        val imp = models.importState
+        if (imp != null && (imp.active || imp.error.isNotEmpty())) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Text(
+                    if (imp.active) "Mengimpor ${models.importName}… ${imp.downloadedStr} / ${imp.totalStr} (${imp.speedStr})"
+                    else "Import gagal: ${imp.error}",
+                    color = if (imp.active) P.textM else AppColors.red,
+                    fontSize = 12.sp,
+                )
+                if (imp.active && imp.totalBytes > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.fillMaxWidth().height(4.dp).background(P.bgInput, RoundedCornerShape(2.dp))) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth((imp.percent / 100.0).toFloat().coerceIn(0f, 1f))
+                                .height(4.dp)
+                                .background(AppColors.accent, RoundedCornerShape(2.dp))
+                        )
+                    }
+                }
+            }
+        }
+        if (models.importError.isNotEmpty()) {
+            Text(
+                models.importError,
+                color = AppColors.orange,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
         if (models.catalog.isEmpty()) {
             Column(
                 Modifier.fillMaxSize(),
@@ -181,8 +289,9 @@ fun ModelsTab(
                     Spacer(Modifier.height(6.dp))
                 }
                 Text(
-                    "Models download from HuggingFace into ${models.modelsDir.absolutePath}. " +
-                        "Tap Settings → Local API Server to change how the engine is exposed.",
+                    "Model hasil download dan import masuk ke ${models.modelsDir.absolutePath}. " +
+                        "Model di /sdcard/AI dan /sdcard/Download juga terbaca kalau akses folder AI diizinkan, " +
+                        "dan dimuat langsung dari sana tanpa disalin.",
                     color = P.textD,
                     fontSize = 11.sp,
                     textAlign = TextAlign.Start,
