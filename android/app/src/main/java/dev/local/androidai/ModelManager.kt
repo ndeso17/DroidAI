@@ -84,6 +84,17 @@ class ModelManager(private val ctx: Context) {
     val downloaded = mutableStateListOf<String>()          // filenames on disk
     val active = mutableStateMapOf<String, DownloadState>() // filename -> state
 
+    // filename -> absolute path for models found in shared folders
+    // (/sdcard/AI, /sdcard/Download). Those load in place; the app never
+    // copies or deletes them.
+    val externalPaths = mutableStateMapOf<String, String>()
+
+    // Import (file picker) progress, shown as a banner in the Models tab.
+    var importName by mutableStateOf("")
+    var importState by mutableStateOf<DownloadState?>(null)
+    var importError by mutableStateOf("")
+
+
     var loadingModel by mutableStateOf("")    // filename being loaded
     var loadProgress by mutableStateOf(0.0)
     var loadStatus by mutableStateOf("")
@@ -129,16 +140,6 @@ class ModelManager(private val ctx: Context) {
             }
         }
     }
-
-    // filename -> absolute path for models found in shared folders
-    // (/sdcard/AI, /sdcard/Download). Those load in place; the app never
-    // copies or deletes them.
-    val externalPaths = mutableStateMapOf<String, String>()
-
-    // Import (file picker) progress, shown as a banner in the Models tab.
-    var importName by mutableStateOf("")
-    var importState by mutableStateOf<DownloadState?>(null)
-    var importError by mutableStateOf("")
 
     fun scanDownloaded() {
         downloaded.clear()
