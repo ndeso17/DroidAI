@@ -698,6 +698,12 @@ struct Msg {
     role: String,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    tool_calls: Option<Value>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -727,6 +733,12 @@ struct ChatReq {
     /// (valid JSON by construction), `json_schema` is converted to one.
     #[serde(default)]
     response_format: Option<Value>,
+    /// OpenAI `tools` definitions (`[{"type":"function","function":{...}}]`).
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    /// OpenAI `tool_choice`: "none" | "auto" | "required" | {"type":"function","function":{"name":"..."}}.
+    #[serde(default)]
+    tool_choice: Option<Value>,
     /// Combo mode for coding agents: `true` (auto-use all `.gguf` in model dir, max 3)
     /// or `["modelA.gguf", "modelB.gguf"]`. Runs sequentially with unload-before-load.
     #[serde(default)]
@@ -878,9 +890,166 @@ fn text_of(v: &Value) -> String {
     }
 }
 
+enum ToolChoice {
+    None,
+    Auto,
+    Required(Vec<String>),
+}
+
+/// Extract `(name, description, parameters)` from OpenAI `tools` entries.
+fn parse_tools(raw: &[Value]) -> Vec<(String, String, Value)> {
+    raw.iter()
+        .filter_map(|t| {
+            let f = t.get("function").unwrap_or(t);
+            let name = f.get("name").and_then(|v| v.as_str())?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let desc = f
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let params = f.get("parameters").cloned().unwrap_or_else(|| json!({}));
+            Some((name.to_string(), desc, params))
+        })
+        .collect()
+}
+
+fn resolve_tool_choice(choice: Option<&Value>, names: &[String]) -> Result<ToolChoice, String> {
+    if names.is_empty() {
+        return Ok(ToolChoice::None);
+    }
+    match choice {
+        None => Ok(ToolChoice::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(ToolChoice::None),
+            "auto" => Ok(ToolChoice::Auto),
+            "required" => Ok(ToolChoice::Required(names.to_vec())),
+            other => Err(format!("unsupported tool_choice: {other}")),
+        },
+        Some(Value::Object(map)) => {
+            let fn_name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| map.get("name").and_then(|v| v.as_str()));
+            match fn_name {
+                Some(n) if names.iter().any(|x| x == n) => {
+                    Ok(ToolChoice::Required(vec![n.to_string()]))
+                }
+                Some(n) => Err(format!("tool_choice names undeclared tool: {n}")),
+                None => Err("tool_choice object missing function.name".into()),
+            }
+        }
+        Some(_) => Err("invalid tool_choice".into()),
+    }
+}
+
+/// Compact tool spec block fitted to `max_chars` so giant OpenCode schemas
+/// cannot blow out `n_ctx`.
+fn render_tools_prompt(tools: &[(String, String, Value)], max_chars: usize) -> String {
+    let footer = "\nTo call a tool, respond ONLY with JSON: {\"tool\":\"<name>\",\"arguments\":{...}}";
+    let mut out = String::from("Available tools:\n");
+    let limit = max_chars.saturating_sub(footer.len());
+    for (name, desc, params) in tools {
+        let req: Vec<&str> = params
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let args: Vec<String> = params
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|m| {
+                m.keys()
+                    .map(|k| {
+                        if req.contains(&k.as_str()) {
+                            format!("{k}*")
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let short_desc: String = desc.chars().take(80).collect();
+        let line = if short_desc.is_empty() {
+            format!("- {name}({})\n", args.join(", "))
+        } else {
+            format!("- {name}({}): {short_desc}\n", args.join(", "))
+        };
+        if out.len() + line.len() > limit {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.push_str(footer);
+    out
+}
+
+/// Parse `{"tool": "...", "arguments": {...}}` (optionally fenced) into an
+/// OpenAI `tool_calls` element. Returns `None` if not a valid declared call.
+fn parse_tool_call(text: &str, allowed: &[String], call_id_seed: u64) -> Option<Value> {
+    let t = text.trim();
+    let body = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(t);
+    let v: Value = serde_json::from_str(body).ok()?;
+    let name = v.get("tool").and_then(|x| x.as_str())?.trim();
+    if name.is_empty() || (!allowed.is_empty() && !allowed.iter().any(|x| x == name)) {
+        return None;
+    }
+    let args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return None;
+    }
+    Some(json!({
+        "id": format!("call_{call_id_seed}_0"),
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
+        }
+    }))
+}
+
 fn to_pairs(msgs: &[Msg]) -> Vec<(String, String)> {
     msgs.iter()
-        .map(|m| (m.role.clone(), text_of(&m.content)))
+        .map(|m| {
+            let mut text = text_of(&m.content);
+            if m.role == "tool" {
+                let tag = m
+                    .tool_call_id
+                    .as_deref()
+                    .or(m.name.as_deref())
+                    .unwrap_or("tool");
+                // Map `tool` -> `user` so chat templates without a tool role
+                // (e.g. DeepSeek-R1/Qwen variants) never drop the result.
+                return ("user".to_string(), format!("[tool_result {tag}]\n{text}"));
+            }
+            if m.role == "assistant" && text.trim().is_empty() {
+                if let Some(Value::Array(calls)) = &m.tool_calls {
+                    let rendered: Vec<String> = calls
+                        .iter()
+                        .filter_map(|c| {
+                            let f = c.get("function")?;
+                            let n = f.get("name")?.as_str()?;
+                            let a = f.get("arguments").and_then(|x| x.as_str()).unwrap_or("{}");
+                            Some(format!("{{\"tool\":\"{n}\",\"arguments\":{a}}}"))
+                        })
+                        .collect();
+                    if !rendered.is_empty() {
+                        text = rendered.join("\n");
+                    }
+                }
+            }
+            (m.role.clone(), text)
+        })
         .collect()
 }
 
@@ -947,15 +1116,33 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         return (StatusCode::BAD_REQUEST, "messages empty").into_response();
     }
     // Structured output is enforced by a GBNF grammar: resolved here so a
-    // malformed `response_format` is a 400, and so the prompt/think-mode below
-    // can react to it (no scratchpad: it leaks prose into `content` and eats
-    // the small output budget).
+    // malformed `response_format` or `tool_choice` is a 400, and so the
+    // prompt/think-mode below can react to it (no scratchpad: it leaks prose
+    // into `content` and eats the small output budget).
+    let tools = req
+        .tools
+        .as_deref()
+        .map(parse_tools)
+        .unwrap_or_default();
+    let tool_names: Vec<String> = tools.iter().map(|(n, _, _)| n.clone()).collect();
+    let tool_choice = match resolve_tool_choice(req.tool_choice.as_ref(), &tool_names) {
+        Ok(tc) => tc,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let tools_active = !matches!(tool_choice, ToolChoice::None) && !tools.is_empty();
+    let mut forced_tool_call = false;
     let grammar = match req.response_format.as_ref() {
         Some(rf) => match crate::grammar::for_response_format(rf) {
             Ok(g) => g,
             Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
         },
-        None => None,
+        None => match &tool_choice {
+            ToolChoice::Required(targets) => {
+                forced_tool_call = true;
+                Some(crate::grammar::tool_call(targets))
+            }
+            _ => None,
+        },
     };
     let structured = grammar.is_some();
     let mode = if structured {
@@ -1028,8 +1215,20 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     };
     let bud = budget(ctx, requested_max);
 
-    // 3. prompt assembly: system rules, scratchpad, search note, history
+    // 3. prompt assembly: tools spec (budget-capped), system rules, scratchpad, search note, history
+    let mut char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    if !stream {
+        char_budget = char_budget.min(NONSTREAM_PROMPT_CHARS);
+    }
     let mut prompt_pairs: Vec<(String, String)> = Vec::new();
+    if tools_active {
+        // Placed first and capped at 1/3 budget so `fit_pairs_to_budget` keeps
+        // tool signatures even when a client sends a giant system prompt.
+        prompt_pairs.push((
+            "system".to_string(),
+            render_tools_prompt(&tools, (char_budget / 3).max(200)),
+        ));
+    }
     if !pairs.iter().any(|(r, _)| r == "system") {
         prompt_pairs.push(("system".to_string(), default_system(mode)));
     }
@@ -1048,10 +1247,6 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     //    Non-streaming prompts are capped harder: prefill on the phone runs at
     //    ~17 tok/s, so a 787-token system prompt alone eats 45s of the 60s
     //    client timeout before the first output token.
-    let mut char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
-    if !stream {
-        char_budget = char_budget.min(NONSTREAM_PROMPT_CHARS);
-    }
     let msgs_json: Vec<Value> = prompt_pairs
         .iter()
         .map(|(r, c)| json!({"role": r, "content": c}))
@@ -1092,7 +1287,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     } else {
         None
     };
-    let hold_result = req.hold_result || combo_plan.is_some();
+    let hold_result = req.hold_result || combo_plan.is_some() || forced_tool_call;
     let unload_after = req.unload_after;
     let _auto_switch_flag = req.auto_switch;
 
@@ -1118,6 +1313,11 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         let cancel_task = cancel.clone();
         let app_task = app.clone();
         let app_block = app.clone();
+        let tool_names_task = if tools_active {
+            tool_names.clone()
+        } else {
+            Vec::new()
+        };
         // prepend a meta event so the UI can show the plan before tokens
         let plan_json2 = plan_json.clone();
         let search_json2 = search_json.clone();
@@ -1205,7 +1405,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                     Ok(out)
                 } else {
-                    let r = run_generation(
+                    let mut r = run_generation(
                         &app_block,
                         single_switch_task.as_deref(),
                         final_pairs,
@@ -1222,9 +1422,27 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         unload_after,
                         grammar.clone(),
                     );
-                    if let Ok(ref out) = r {
+                    if let Ok(ref mut out) = r {
                         if hold_result {
-                            emit_held_sse(&sink_tx_task, &head_task, out);
+                            let tc = if !tool_names_task.is_empty() {
+                                parse_tool_call(&out.answer, &tool_names_task, head_task.created)
+                            } else {
+                                None
+                            };
+                            if let Some(mut tc) = tc {
+                                tc["index"] = json!(0);
+                                let v = json!({
+                                    "id": head_task.id,
+                                    "object": "chat.completion.chunk",
+                                    "created": head_task.created,
+                                    "model": head_task.model,
+                                    "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}],
+                                });
+                                let _ = sink_tx_task.blocking_send(Bytes::from(format!("data: {v}\n\n")));
+                                out.finish = "tool_calls".into();
+                            } else {
+                                emit_held_sse(&sink_tx_task, &head_task, out);
+                            }
                             *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                                 "held": true,
                                 "mode": "single_hold",
@@ -1421,6 +1639,29 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                 if out.answer.trim().is_empty() && !out.reasoning.trim().is_empty() {
                     out.answer = out.reasoning.trim().to_string();
                 }
+                let parsed_tc = if tools_active {
+                    parse_tool_call(&out.answer, &tool_names, created)
+                } else {
+                    None
+                };
+                let (msg_json, finish_reason) = if let Some(tc) = parsed_tc {
+                    (
+                        json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [tc],
+                        }),
+                        "tool_calls".to_string(),
+                    )
+                } else {
+                    (
+                        json!({
+                            "role": "assistant",
+                            "content": out.answer,
+                        }),
+                        out.finish.clone(),
+                    )
+                };
                 let mut v = json!({
                     "id": id,
                     "object": "chat.completion",
@@ -1428,11 +1669,8 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     "model": model,
                     "choices": [{
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": out.answer,
-                        },
-                        "finish_reason": out.finish,
+                        "message": msg_json,
+                        "finish_reason": finish_reason,
                     }],
                     "usage": {
                         "prompt_tokens": out.prompt_tokens,
@@ -1995,6 +2233,9 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
     let msgs = vec![Msg {
         role: "user".into(),
         content: Value::String(prompt),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
     }];
     let chat_req = ChatReq {
         model: None,
@@ -2008,6 +2249,8 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
         web: false,
         seed: None,
         response_format: None,
+        tools: None,
+        tool_choice: None,
         combo: None,
         combiner: None,
         hold_result: false,
@@ -2270,5 +2513,86 @@ mod tests {
         let total: usize = out.iter().map(|(_, c)| c.len()).sum();
         assert!(total <= 2100);
         assert!(out.last().unwrap().1.ends_with("akhir🙂"));
+    }
+
+    #[test]
+    fn phase3_tools_parsing_choice_and_budget() {
+        let raw = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {"type": "integer"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({"name": "bash", "description": "Run shell command"}),
+        ];
+        let parsed = parse_tools(&raw);
+        assert_eq!(parsed.len(), 2);
+        let names: Vec<String> = parsed.iter().map(|(n, _, _)| n.clone()).collect();
+
+        assert!(matches!(resolve_tool_choice(None, &names), Ok(ToolChoice::Auto)));
+        assert!(matches!(resolve_tool_choice(Some(&json!("none")), &names), Ok(ToolChoice::None)));
+        assert!(matches!(
+            resolve_tool_choice(Some(&json!("required")), &names),
+            Ok(ToolChoice::Required(ref v)) if v.len() == 2
+        ));
+        assert!(matches!(
+            resolve_tool_choice(Some(&json!({"type":"function","function":{"name":"bash"}})), &names),
+            Ok(ToolChoice::Required(ref v)) if v == &vec!["bash".to_string()]
+        ));
+        assert!(resolve_tool_choice(
+            Some(&json!({"type":"function","function":{"name":"missing"}})),
+            &names
+        )
+        .is_err());
+
+        let prompt = render_tools_prompt(&parsed, 220);
+        assert!(prompt.contains("read_file("));
+        assert!(prompt.contains("path*"));
+        assert!(prompt.len() <= 240);
+
+        let tc = parse_tool_call(r#"```json
+{"tool":"read_file","arguments":{"path":"src/main.rs"}}
+```"#, &names, 77).expect("valid fenced call");
+        assert_eq!(tc["id"], "call_77_0");
+        assert_eq!(tc["function"]["name"], "read_file");
+        assert_eq!(tc["function"]["arguments"], r#"{"path":"src/main.rs"}"#);
+        assert!(parse_tool_call(r#"{"tool":"nope","arguments":{}}"#, &names, 77).is_none());
+
+        let msgs = vec![
+            Msg {
+                role: "assistant".into(),
+                content: Value::Null,
+                tool_calls: Some(json!([tc])),
+                tool_call_id: None,
+                name: None,
+            },
+            Msg {
+                role: "tool".into(),
+                content: json!("fn main() {}"),
+                tool_calls: None,
+                tool_call_id: Some("call_77_0".into()),
+                name: Some("read_file".into()),
+            },
+        ];
+        let pairs = to_pairs(&msgs);
+        assert_eq!(pairs[0].0, "assistant");
+        assert!(pairs[0].1.contains("\"tool\":\"read_file\""));
+        assert_eq!(pairs[1].0, "user");
+        assert!(pairs[1].1.starts_with("[tool_result call_77_0]"));
+
+        // streaming allows max_tokens > 1024 up to n_ctx - 256
+        let b = budget(4096, Some(2048));
+        assert_eq!(b.output_tokens, 2048);
+        assert_eq!(b.prompt_tokens, 4096 - 2048 - 32);
     }
 }
