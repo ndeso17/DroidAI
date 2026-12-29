@@ -34,3 +34,7 @@ android/.externalNativeBuild/
 .DS_Store
 *~
 *.swp
+
+# Debug-only signing key: shared on purpose so CI and laptop APKs install
+# over each other. Never used for release.
+!android/keystore/debug.jks
