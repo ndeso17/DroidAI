@@ -19,6 +19,22 @@ android {
         ndk.abiFilters += "arm64-v8a"
     }
 
+    signingConfigs {
+        // Committed debug key: the phone already trusts it, and every builder
+        // (CI runner included) signs with the same cert, so `adb install -r`
+        // keeps working instead of failing on a signature mismatch.
+        // Debug only - release still needs a real key.
+        getByName("debug") {
+            val ks = rootProject.file("keystore/debug.jks")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -26,6 +42,7 @@ android {
         debug {
             // Debug builds skip shrinkers but must still ship the .so files.
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
