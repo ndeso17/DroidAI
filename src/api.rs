@@ -40,6 +40,21 @@ use crate::engine_state::Engine;
 use crate::search::{render_for_prompt, Searcher};
 use crate::think;
 
+/// OpenAI-compatible non-streaming clients (9router, many agent routers) wait
+/// only 60s for response headers. Keep both prompt prefill and output short
+/// enough that a reply always lands before that deadline.
+const NONSTREAM_MAX_TOKENS: u32 = 256;
+const NONSTREAM_PROMPT_CHARS: usize = 2000;
+const NONSTREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Aborts a spawned tokio task when dropped (handler/client cancelled).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub model_path: Option<PathBuf>,
@@ -708,6 +723,10 @@ struct ChatReq {
     web: bool,
     #[serde(default)]
     seed: Option<u32>,
+    /// OpenAI `response_format`. `json_object` is enforced with a GBNF grammar
+    /// (valid JSON by construction), `json_schema` is converted to one.
+    #[serde(default)]
+    response_format: Option<Value>,
     /// Combo mode for coding agents: `true` (auto-use all `.gguf` in model dir, max 3)
     /// or `["modelA.gguf", "modelB.gguf"]`. Runs sequentially with unload-before-load.
     #[serde(default)]
@@ -927,7 +946,23 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     if req.messages.is_empty() {
         return (StatusCode::BAD_REQUEST, "messages empty").into_response();
     }
-    let mode = think_mode(&req.think);
+    // Structured output is enforced by a GBNF grammar: resolved here so a
+    // malformed `response_format` is a 400, and so the prompt/think-mode below
+    // can react to it (no scratchpad: it leaks prose into `content` and eats
+    // the small output budget).
+    let grammar = match req.response_format.as_ref() {
+        Some(rf) => match crate::grammar::for_response_format(rf) {
+            Ok(g) => g,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        },
+        None => None,
+    };
+    let structured = grammar.is_some();
+    let mode = if structured {
+        "fast"
+    } else {
+        think_mode(&req.think)
+    };
     let mut pairs = to_pairs(&req.messages);
     let last_user = pairs
         .iter()
@@ -940,11 +975,13 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     //    a slot; streaming requests acquire inside the SSE task so headers +
     //    keep-alive heartbeats go out immediately even while queued.
     let stream = req.stream;
+    let req_started = std::time::Instant::now();
     let cancel = Arc::new(AtomicI32::new(0));
     let early_permit = if stream {
         None
     } else {
-        match acquire_slot(&app.queue, &cancel, std::time::Duration::from_secs(600)).await {
+        let wait = NONSTREAM_DEADLINE.min(std::time::Duration::from_secs(600));
+        match acquire_slot(&app.queue, &cancel, wait).await {
             Some(p) => {
                 app.busy.store(true, Ordering::SeqCst);
                 Some((p, BusyGuard(app.clone())))
@@ -977,7 +1014,19 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         Ok(e) if e.is_loaded() => e.n_ctx,
         _ => app.cfg.n_ctx,
     };
-    let bud = budget(ctx, req.max_tokens);
+    // Non-streaming replies must fit the 60s client timeout: cap the output
+    // tokens (9router sends max_tokens=1024, which takes ~2 minutes on phone
+    // CPU) before computing the prompt budget.
+    let requested_max = if stream {
+        req.max_tokens
+    } else {
+        Some(
+            req.max_tokens
+                .unwrap_or(NONSTREAM_MAX_TOKENS)
+                .min(NONSTREAM_MAX_TOKENS),
+        )
+    };
+    let bud = budget(ctx, requested_max);
 
     // 3. prompt assembly: system rules, scratchpad, search note, history
     let mut prompt_pairs: Vec<(String, String)> = Vec::new();
@@ -996,7 +1045,13 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     // 4. pre-trim by characters, then hard-clamp oversized single messages
     //    (e.g. OpenCode 12k-token system/tool prompts) using a conservative
     //    code/JSON ratio (~2.8 chars/token) so prefill fits in n_ctx.
-    let char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    //    Non-streaming prompts are capped harder: prefill on the phone runs at
+    //    ~17 tok/s, so a 787-token system prompt alone eats 45s of the 60s
+    //    client timeout before the first output token.
+    let mut char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    if !stream {
+        char_budget = char_budget.min(NONSTREAM_PROMPT_CHARS);
+    }
     let msgs_json: Vec<Value> = prompt_pairs
         .iter()
         .map(|(r, c)| json!({"role": r, "content": c}))
@@ -1020,12 +1075,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     let top_p = req.top_p.unwrap_or(0.95);
     let top_k = req.top_k.unwrap_or(40);
     let seed = req.seed.unwrap_or_else(|| now_secs() as u32);
-    let max_tokens = if req.max_tokens.is_none() && !req.stream {
-        // Non-streaming HTTP clients (e.g. 9router) commonly timeout at 60s.
-        bud.output_tokens.min(384)
-    } else {
-        bud.output_tokens
-    };
+    let max_tokens = bud.output_tokens;
     let raw_think_model = mode == "model";
 
     let id = format!("chatcmpl-{}", now_secs());
@@ -1077,7 +1127,12 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                 "object": "chat.completion.chunk",
                 "created": head2.created,
                 "model": head2.model,
-                "choices": [{"index":0,"delta":{},"finish_reason":null}],
+                // 9router drops chunks whose delta is empty, so a bare meta
+                // event never reaches the client: it waits for the first real
+                // token and aborts at its timeout while we are still prefilling
+                // or queued. A leading newline is a non-empty content delta and
+                // gets forwarded immediately.
+                "choices": [{"index":0,"delta":{"content":"\n"},"finish_reason":null}],
             });
             if let Some(p) = &plan_json2 {
                 v["android_ai"] = json!({"think": p});
@@ -1145,6 +1200,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         sink_tx_task.clone(),
                         cancel_block.clone(),
                         unload_after,
+                        grammar.clone(),
                     )?;
                     *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                     Ok(out)
@@ -1164,6 +1220,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         sink_tx_task.clone(),
                         cancel_block.clone(),
                         unload_after,
+                        grammar.clone(),
                     );
                     if let Ok(ref out) = r {
                         if hold_result {
@@ -1294,6 +1351,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     sink_tx,
                     cancel_task,
                     unload_after,
+                    grammar.clone(),
                 )?;
                 *combo_meta_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                 Ok(out)
@@ -1313,6 +1371,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     sink_tx,
                     cancel_task,
                     unload_after,
+                    grammar.clone(),
                 )
             };
             if let Err(ref e) = res {
@@ -1324,10 +1383,44 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         // or times out, otherwise `busy` stays stuck true until it finishes.
         let mut cancel_drop = CancelOnDrop::new(cancel.clone());
         drop(rx);
+        // Hard response deadline from request arrival (queue wait included).
+        // Returning a partial answer before 9router's 60s header timeout beats
+        // a client-side abort that leaves the slot busy until cancellation.
+        let remaining = NONSTREAM_DEADLINE.saturating_sub(req_started.elapsed());
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog_done = Arc::new(AtomicBool::new(false));
+        let watchdog = if remaining.is_zero() {
+            timed_out.store(true, Ordering::SeqCst);
+            cancel.store(1, Ordering::SeqCst);
+            None
+        } else {
+            let c = cancel.clone();
+            let t = timed_out.clone();
+            let d = watchdog_done.clone();
+            Some(AbortOnDrop(tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                if !d.load(Ordering::SeqCst) {
+                    t.store(true, Ordering::SeqCst);
+                    c.store(1, Ordering::SeqCst);
+                }
+            })))
+        };
         let res = gen.await;
+        watchdog_done.store(true, Ordering::SeqCst);
+        drop(watchdog);
         cancel_drop.disarm();
+        let deadline_hit = timed_out.load(Ordering::SeqCst);
         match res {
-            Ok(Ok(out)) => {
+            Ok(Ok(mut out)) => {
+                if deadline_hit {
+                    out.finish = "length".into();
+                }
+                // Reasoning models can spend the whole (capped) budget inside
+                // `<think>` and leave `content` empty; clients like 9router treat
+                // that as a failed completion and retry until they time out.
+                if out.answer.trim().is_empty() && !out.reasoning.trim().is_empty() {
+                    out.answer = out.reasoning.trim().to_string();
+                }
                 let mut v = json!({
                     "id": id,
                     "object": "chat.completion",
@@ -1352,6 +1445,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         "n_ctx": out.n_ctx,
                         "reused_tokens": out.reused_tokens,
                         "dropped": out.dropped,
+                        "deadline": deadline_hit,
                     }
                 });
                 if !out.reasoning.is_empty() {
@@ -1368,6 +1462,25 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     v["android_ai"]["held"] = json!(true);
                 }
                 Json(v).into_response()
+            }
+            Ok(Err(e)) if deadline_hit && e.contains("cancel") => {
+                // Deadline hit during prompt prefill: still answer within the
+                // client timeout instead of turning it into a 502/timeout.
+                log::warn!("nonstream deadline hit during prefill");
+                Json(json!({
+                    "id": id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "\n"},
+                        "finish_reason": "length",
+                    }],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    "android_ai": {"deadline": true},
+                }))
+                .into_response()
             }
             Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1639,6 +1752,7 @@ fn run_combo(
     tx: mpsc::Sender<Bytes>,
     cancel: Arc<AtomicI32>,
     unload_after: bool,
+    grammar: Option<String>,
 ) -> Result<(GenOut, Value), String> {
     let total_steps = plan.drafts.len() + usize::from(plan.combiner.is_some());
     // Phone CPU runs every pass sequentially; cap drafts (only feed the
@@ -1681,6 +1795,7 @@ fn run_combo(
             tx.clone(),
             cancel.clone(),
             false,
+            grammar.clone(),
         )?;
         records.push(DraftRecord {
             model: name.clone(),
@@ -1732,6 +1847,7 @@ fn run_combo(
             tx.clone(),
             cancel.clone(),
             unload_after,
+            grammar.clone(),
         )?;
         (out, Some(cname), "combo")
     } else {
@@ -1777,6 +1893,7 @@ fn run_generation(
     tx: mpsc::Sender<Bytes>,
     cancel: Arc<AtomicI32>,
     unload_after: bool,
+    grammar: Option<String>,
 ) -> Result<GenOut, String> {
     let t0 = std::time::Instant::now();
     let mut engine = app.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
@@ -1802,6 +1919,7 @@ fn run_generation(
             cancel_ptr(&cancel),
             Some(on_piece),
             &sink as *const Sink as *mut c_void,
+            grammar.as_deref(),
         )?
     };
     sink.flush();
@@ -1818,8 +1936,17 @@ fn run_generation(
     } else {
         "stop"
     };
-    let answer = sink.answer.borrow().clone();
-    let reasoning = sink.reasoning.borrow().clone();
+    // Safety net: the streaming `Sink` splits tag-delimited reasoning, but a
+    // model that emits one unsplit block (or a stray close tag) must still not
+    // leak prose into `content` - JSON/tool-call parsers choke on it.
+    let (leaked, answer) = match crate::think::split_think_block(&sink.answer.borrow()) {
+        (Some(r), a) => (r, a),
+        (None, a) => (String::new(), a),
+    };
+    let mut reasoning = sink.reasoning.borrow().clone();
+    if !leaked.is_empty() {
+        reasoning.push_str(&leaked);
+    }
     Ok(GenOut {
         answer,
         reasoning,
@@ -1880,6 +2007,7 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
         think: Some(Value::String("none".into())),
         web: false,
         seed: None,
+        response_format: None,
         combo: None,
         combiner: None,
         hold_result: false,

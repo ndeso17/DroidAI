@@ -18,6 +18,7 @@ pub mod api;
 pub mod ctxmgr;
 pub mod engine;
 pub mod engine_state;
+pub mod grammar;
 pub mod search;
 pub mod think;
 pub mod web;

@@ -33,6 +33,7 @@ extern "C" {
         cancel: *mut c_int,
         cb: Option<PieceCb>,
         ud: *mut c_void,
+        grammar: *const c_char,
     ) -> c_int;
     pub fn ai_engine_chat_prompt(
         e: *mut Engine,
@@ -79,6 +80,7 @@ mod android_link {
             cancel: *mut c_int,
             cb: Option<PieceCb>,
             ud: *mut c_void,
+            grammar: *const c_char,
         ) -> c_int;
         pub fn ai_engine_chat_prompt(
             e: *mut Engine,
@@ -205,7 +207,15 @@ pub fn generate(
     cancel: *mut i32,
     cb: Option<PieceCb>,
     sink: *mut c_void,
+    grammar: Option<&str>,
 ) -> Result<i32, String> {
+    // NUL inside a grammar would truncate the C string silently; reject it.
+    let grammar = match grammar {
+        Some(g) if !g.trim().is_empty() => Some(
+            std::ffi::CString::new(g).map_err(|_| "grammar contains NUL".to_string())?,
+        ),
+        _ => None,
+    };
     let n = unsafe {
         ai_engine_generate(
             raw.0,
@@ -217,6 +227,7 @@ pub fn generate(
             cancel,
             cb,
             sink,
+            grammar.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()),
         )
     };
     if n < 0 {
