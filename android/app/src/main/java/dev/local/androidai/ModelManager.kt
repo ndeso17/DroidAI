@@ -154,7 +154,13 @@ class ModelManager(private val ctx: Context) {
         for (dir in EngineFiles.allModelDirs(ctx)) {
             // Shared dirs return null until all-files access is granted.
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", true) }
-                ?.sortedBy { it.name } ?: continue
+                ?.sortedBy { it.name }
+            android.util.Log.i(
+                "android-ai",
+                "scan ${dir.absolutePath}: ${files?.size ?: -1} gguf (allFilesAccess=" +
+                    EngineFiles.hasAllFilesAccess() + ", read=" + dir.canRead() + ")",
+            )
+            if (files == null) continue
             for (f in files) {
                 if (!seen.add(f.name)) continue
                 downloaded.add(f.name)
