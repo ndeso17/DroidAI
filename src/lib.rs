@@ -21,6 +21,7 @@ pub mod engine_state;
 pub mod grammar;
 pub mod search;
 pub mod think;
+pub mod tools_run;
 pub mod web;
 
 #[cfg(target_os = "android")]

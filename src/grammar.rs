@@ -54,6 +54,48 @@ pub fn tool_call(names: &[String]) -> String {
     )
 }
 
+/// Tool-call envelope with per-tool argument schemas:
+/// `{"tool":"<name>","arguments":<schema of that name>}`. The grammar picks the
+/// arguments shape by the tool it named, so `path: string` cannot come out as
+/// `{"path": ["a"]}` (which a 1.5B model did with the generic json-object).
+/// Tools without a usable schema keep the generic json-object arm.
+pub fn tool_call_typed(tools: &[(String, Value)]) -> String {
+    // `key_lit(name)` already carries the double quotes, so each arm is
+    //   "name" ws "," ws "\"arguments\"" ws ":" ws <args-rule>
+    // and the closing `}` of the envelope is shared by every arm.
+    let mut rules: Vec<String> = Vec::new();
+    let mut alts: Vec<String> = Vec::new();
+    for (i, (name, schema)) in tools.iter().enumerate() {
+        let rule = format!("args-{i}");
+        let args = if emit_with(schema, &rule, &mut rules, false).is_ok() {
+            rule
+        } else {
+            "json-object".to_string()
+        };
+        alts.push(format!(
+            r#"{name_lit} "," "\"arguments\"" ":" {args}"#,
+            name_lit = key_lit(name)
+        ));
+    }
+    if alts.is_empty() {
+        alts.push(r#"string "," "\"arguments\"" ":" json-object"#.to_string());
+    }
+    // No `ws` between tokens: the 1.5B model would spend the whole budget on
+    // whitespace slots and never reach the closing brace (seen as 500+ space
+    // tokens before `finish=length`). Compact JSON is all we ever parse.
+    let mut g = format!(
+        r#"root ::= "{{" "\"tool\"" ":" ( {body} ) "}}""#,
+        body = alts.join(" | ")
+    );
+    g.push('\n');
+    for r in &rules {
+        g.push_str(r);
+        g.push('\n');
+    }
+    g.push_str(PRIMITIVES);
+    g
+}
+
 /// Map an OpenAI `response_format` value onto a grammar. `Ok(None)` means
 /// "no constraint" (plain text), `Err` means the client sent something we
 /// cannot honour - better a 400 than silently unconstrained output.
@@ -94,6 +136,19 @@ pub fn from_schema(schema: &Value) -> Result<String, String> {
 }
 
 fn emit(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<(), String> {
+    emit_with(schema, name, rules, true)
+}
+
+/// `ws` is optional everywhere in JSON, but letting the sampler choose it at
+/// every boundary burns the (tiny) tool-call budget on whitespace: a 1.5B model
+/// emitted 500+ newline tokens before closing the brace. That is why
+/// `emit_with(.., ws=false)` produces compact JSON for tool-call grammars.
+fn emit_with(
+    schema: &Value,
+    name: &str,
+    rules: &mut Vec<String>,
+    ws: bool,
+) -> Result<(), String> {
     if let Some(Value::Array(opts)) = schema.get("enum") {
         if opts.is_empty() {
             return Err(format!("{name}: empty enum"));
@@ -108,15 +163,18 @@ fn emit(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<(), Strin
         return Ok(());
     }
     let ty = schema.get("type").and_then(Value::as_str).unwrap_or("json");
+    let w = if ws { "ws " } else { "" };
     match ty {
         "object" => {
-            emit_object(schema, name, rules)?;
+            emit_object(schema, name, rules, ws)?;
         }
         "array" => {
             let items = schema.get("items").cloned().unwrap_or_else(|| json!({}));
             let child = format!("{name}-item");
-            emit(&items, &child, rules)?;
-            rules.push(format!("{name} ::= \"[\" ws ( {child} ( ws \",\" ws {child} )* )? ws \"]\""));
+            emit_with(&items, &child, rules, ws)?;
+            rules.push(format!(
+                "{name} ::= \"[\" {w}( {child} ( {w}\",\" {w}{child} )* )? {w}\" ]\""
+            ));
         }
         "string" => rules.push(format!("{name} ::= string")),
         "integer" => rules.push(format!("{name} ::= integer")),
@@ -129,7 +187,12 @@ fn emit(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<(), Strin
     Ok(())
 }
 
-fn emit_object(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<(), String> {
+fn emit_object(
+    schema: &Value,
+    name: &str,
+    rules: &mut Vec<String>,
+    ws: bool,
+) -> Result<(), String> {
     let empty = serde_json::Map::new();
     let props = schema
         .get("properties")
@@ -145,8 +208,9 @@ fn emit_object(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
 
+    let w = if ws { "ws " } else { "" };
     for (k, v) in props {
-        emit(v, &child(name, k), rules)?;
+        emit_with(v, &child(name, k), rules, ws)?;
     }
 
     let is_req = |k: &str| required.iter().any(|r| r == k);
@@ -157,27 +221,30 @@ fn emit_object(schema: &Value, name: &str, rules: &mut Vec<String>) -> Result<()
     let mut nxt: Option<String> = None;
     for (idx, k) in optional.iter().enumerate().rev() {
         let rule = format!("{name}-opt{idx}");
-        let head = format!("{} ws \":\" ws {} ws", key_lit(k), child(name, k));
+        let head = format!("{} {w}\":\" {w}{} {w}", key_lit(k), child(name, k));
         let body = match &nxt {
-            Some(next) => format!("{head} ( \",\" ws {next} )?"),
+            Some(next) => format!("{head} ( \",\" {w}{next} )?"),
             None => head,
         };
         rules.push(format!("{rule} ::= {body}"));
         nxt = Some(rule);
     }
 
-    let mut seq = String::from("\"{\" ws");
+    // Built without format! so the brace count is unambiguous: one literal
+    // `"{"` for the object opener, one `"}"` at the end.
+    let mut seq = String::from("\"{\"");
+    if !w.is_empty() { seq.push_str(" "); seq.push_str(w); }
     for (i, k) in mandatory.iter().enumerate() {
         if i > 0 {
-            seq.push_str(" \",\" ws");
+            seq.push_str(&format!(" \",\" {w}"));
         }
-        seq.push_str(&format!(" {} ws \":\" ws {} ws", key_lit(k), child(name, k)));
+        seq.push_str(&format!(" {} {w}\":\" {w}{} {w}", key_lit(k), child(name, k)));
     }
     if let Some(t) = &nxt {
         if mandatory.is_empty() {
             seq.push_str(&format!(" {t}?"));
         } else {
-            seq.push_str(&format!(" ( \",\" ws {t} )?"));
+            seq.push_str(&format!(" ( \",\" {w}{t} )?"));
         }
     }
     seq.push_str(" \"}\"");
@@ -292,6 +359,23 @@ mod tests {
     }
 
     #[test]
+    fn object_rule_opens_with_exactly_one_brace() {
+        let g = from_schema(&json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"]
+        }))
+        .unwrap();
+        let root = g.lines().find(|l| l.starts_with("root ::=")).unwrap();
+        assert!(!root.contains("\"{{{\""), "double brace leaked: {root}");
+        assert!(root.contains("\"{\""), "{root}");
+        assert!(root.ends_with("\"}\"") || root.contains("\"}\"") || root.ends_with("}"), "{root}");
+        // count: exactly one opening brace literal and one closing
+        assert_eq!(root.matches("\"{\"").count(), 1, "{root}");
+        assert_eq!(root.matches("\"}\"").count(), 1, "{root}");
+    }
+
+    #[test]
     fn object_without_properties_falls_back_to_generic() {
         let g = from_schema(&json!({"type": "object"})).unwrap();
         assert!(g.contains("root ::= json-object"));
@@ -301,6 +385,30 @@ mod tests {
     fn enum_only_schema_becomes_alternation() {
         let g = from_schema(&json!({"enum": ["a", 1, true]})).unwrap();
         assert!(g.contains("root ::= \"a\" | \"1\" | \"true\""));
+    }
+
+    #[test]
+    fn tool_grammar_typed_args_follow_schema() {
+        let g = tool_call_typed(&[
+            (
+                "read_file".into(),
+                json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+            ),
+            ("bash".into(), json!({"type": "object"})),
+        ]);
+        assert!(g.contains("args-0 ::="), "typed args rule missing:\n{g}");
+        assert!(g.contains("args-1 ::= json-object"), "{g}");
+        assert!(g.contains("args-0-path ::= string"), "{g}");
+        // each tool name is bound to its own arguments rule
+        assert!(g.contains("args-0 |"), "{g}");
+        assert!(g.contains("args-1 )"), "{g}");
+        // required `path` key is present with the typed value
+        assert!(g.contains("args-0-path"), "{g}");
+        assert!(g.contains("\\\"path\\\""), "{g}");
     }
 
     #[test]

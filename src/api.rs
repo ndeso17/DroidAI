@@ -197,6 +197,7 @@ pub fn router(app: Shared) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completion))
         .route("/v1/think", post(think_only))
+        .route("/v1/tools/run", post(crate::tools_run::tools_run))
         .route("/api/state", get(state))
         .route("/api/load", post(load))
         .route("/api/unload", post(unload))
@@ -318,7 +319,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
 }
 
@@ -335,7 +336,7 @@ fn token_eq(given: &str, expected: &str) -> bool {
     diff == 0
 }
 
-fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
+pub(crate) fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
     let Some(tok) = &cfg.token else { return true };
     let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
@@ -897,7 +898,7 @@ enum ToolChoice {
 }
 
 /// Extract `(name, description, parameters)` from OpenAI `tools` entries.
-fn parse_tools(raw: &[Value]) -> Vec<(String, String, Value)> {
+pub(crate) fn parse_tools(raw: &[Value]) -> Vec<(String, String, Value)> {
     raw.iter()
         .filter_map(|t| {
             let f = t.get("function").unwrap_or(t);
@@ -926,7 +927,8 @@ fn resolve_tool_choice(choice: Option<&Value>, names: &[String]) -> Result<ToolC
         Some(Value::String(s)) => match s.as_str() {
             "none" => Ok(ToolChoice::None),
             "auto" => Ok(ToolChoice::Auto),
-            "required" => Ok(ToolChoice::Required(names.to_vec())),
+            // "required" forces at least one call; "any" is OpenAI's alias.
+            "required" | "any" => Ok(ToolChoice::Required(names.to_vec())),
             other => Err(format!("unsupported tool_choice: {other}")),
         },
         Some(Value::Object(map)) => {
@@ -950,8 +952,10 @@ fn resolve_tool_choice(choice: Option<&Value>, names: &[String]) -> Result<ToolC
 /// Compact tool spec block fitted to `max_chars` so giant OpenCode schemas
 /// cannot blow out `n_ctx`.
 fn render_tools_prompt(tools: &[(String, String, Value)], max_chars: usize) -> String {
-    let footer = "\nTo call a tool, respond ONLY with JSON: {\"tool\":\"<name>\",\"arguments\":{...}}";
-    let mut out = String::from("Available tools:\n");
+    let footer = "\nTo call a tool, respond ONLY with JSON: {\"tool\":\"<name>\",\"arguments\":{...}}. \
+                  When a tool result arrives (a message starting with [tool_result), use it to \
+                  answer the user in plain text - do not repeat the tool call.";
+    let mut out = String::from("Available tools (call one at a time):\n");
     let limit = max_chars.saturating_sub(footer.len());
     for (name, desc, params) in tools {
         let req: Vec<&str> = params
@@ -1016,6 +1020,112 @@ fn parse_tool_call(text: &str, allowed: &[String], call_id_seed: u64) -> Option<
             "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
         }
     }))
+}
+
+/// JSON-Schema validation for tool arguments (the subset tools actually use).
+/// The grammar restricts the tool *name*; this restricts the *arguments*, so a
+/// model that puts `line: "seven"` fails the loop instead of corrupting state.
+pub(crate) fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
+    let ty = schema.get("type").and_then(|t| t.as_str());
+    if let Some(enum_vals) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !enum_vals.iter().any(|e| e == args) {
+            return Err(format!("{args} not in enum"));
+        }
+    }
+    match ty {
+        Some("object") | None if schema.get("properties").is_some() => {
+            let Some(obj) = args.as_object() else {
+                return Err(format!("expected object, got {args}"));
+            };
+            if let Some(req) = schema.get("required").and_then(|r| r.as_array()) {
+                for k in req.iter().filter_map(|k| k.as_str()) {
+                    if !obj.contains_key(k) {
+                        return Err(format!("missing required field `{k}`"));
+                    }
+                }
+            }
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    if let Some(v) = obj.get(k) {
+                        validate_args(sub, v).map_err(|e| format!("{k}: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("array") => {
+            let Some(arr) = args.as_array() else {
+                return Err(format!("expected array, got {args}"));
+            };
+            if let Some(items) = schema.get("items") {
+                for (i, v) in arr.iter().enumerate() {
+                    validate_args(items, v).map_err(|e| format!("[{i}]: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+        Some("string") => {
+            if args.is_string() {
+                Ok(())
+            } else {
+                Err(format!("expected string, got {args}"))
+            }
+        }
+        Some("integer") => {
+            if args.as_i64().is_some() || args.as_u64().is_some() {
+                Ok(())
+            } else {
+                Err(format!("expected integer, got {args}"))
+            }
+        }
+        Some("number") => {
+            if args.is_number() {
+                Ok(())
+            } else {
+                Err(format!("expected number, got {args}"))
+            }
+        }
+        Some("boolean") => {
+            if args.is_boolean() {
+                Ok(())
+            } else {
+                Err(format!("expected boolean, got {args}"))
+            }
+        }
+        Some("null") => {
+            if args.is_null() {
+                Ok(())
+            } else {
+                Err(format!("expected null, got {args}"))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Loop-side parse: unlike `parse_tool_call` (which only reports a call when
+/// the JSON parses) this always yields a value so the loop can tell the model
+/// *why* its arguments were rejected and let it retry.
+pub(crate) fn parse_tool_call_loose(text: &str) -> Option<(String, Value)> {
+    let t = text.trim();
+    let body = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(t);
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&body[start..=end]).ok()?;
+    let name = v.get("tool").and_then(|x| x.as_str())?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    Some((name, args))
 }
 
 fn to_pairs(msgs: &[Msg]) -> Vec<(String, String)> {
@@ -1139,7 +1249,18 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         None => match &tool_choice {
             ToolChoice::Required(targets) => {
                 forced_tool_call = true;
-                Some(crate::grammar::tool_call(targets))
+                let typed: Vec<(String, Value)> = targets
+                    .iter()
+                    .map(|n| {
+                        let schema = tools
+                            .iter()
+                            .find(|(tn, _, _)| tn == n)
+                            .map(|(_, _, p)| p.clone())
+                            .unwrap_or_else(|| json!({}));
+                        (n.clone(), schema)
+                    })
+                    .collect();
+                Some(crate::grammar::tool_call_typed(&typed))
             }
             _ => None,
         },
@@ -1203,8 +1324,10 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     };
     // Non-streaming replies must fit the 60s client timeout: cap the output
     // tokens (9router sends max_tokens=1024, which takes ~2 minutes on phone
-    // CPU) before computing the prompt budget.
-    let requested_max = if stream {
+    // CPU) before computing the prompt budget. Tool turns are exempt: a model
+    // that has to reason before emitting the `{"tool":...}` envelope needs the
+    // headroom, and a truncated tool turn would never be a valid call.
+    let requested_max = if stream || tools_active {
         req.max_tokens
     } else {
         Some(
@@ -1287,7 +1410,10 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     } else {
         None
     };
-    let hold_result = req.hold_result || combo_plan.is_some() || forced_tool_call;
+    // Tool turns are held like combo results: the client wants a parsed
+    // `tool_calls` object, not the raw `{"tool":...}` envelope streamed as
+    // content. Non-streaming is unaffected (it already buffers).
+    let hold_result = req.hold_result || combo_plan.is_some() || forced_tool_call || tools_active;
     let unload_after = req.unload_after;
     let _auto_switch_flag = req.auto_switch;
 
@@ -2555,10 +2681,11 @@ mod tests {
         )
         .is_err());
 
-        let prompt = render_tools_prompt(&parsed, 220);
+        let prompt = render_tools_prompt(&parsed, 320);
         assert!(prompt.contains("read_file("));
         assert!(prompt.contains("path*"));
-        assert!(prompt.len() <= 240);
+        assert!(prompt.len() <= 340);
+        assert!(prompt.contains("[tool_result]") || prompt.contains("[tool_result"));
 
         let tc = parse_tool_call(r#"```json
 {"tool":"read_file","arguments":{"path":"src/main.rs"}}
@@ -2594,5 +2721,31 @@ mod tests {
         let b = budget(4096, Some(2048));
         assert_eq!(b.output_tokens, 2048);
         assert_eq!(b.prompt_tokens, 4096 - 2048 - 32);
+    }
+
+    #[test]
+    fn phase4_arg_validation_and_loose_parse() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "line": {"type": "integer"},
+                "mode": {"enum": ["r", "w"]},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["path"]
+        });
+        assert!(validate_args(&schema, &json!({"path":"a.rs","line":3})).is_ok());
+        assert!(validate_args(&schema, &json!({"line":3})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","line":"3"})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","mode":"x"})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","tags":[1]})).is_err());
+        assert!(validate_args(&schema, &json!("not an object")).is_err());
+
+        let (n, a) = parse_tool_call_loose("sure: {\"tool\":\"read_file\",\"arguments\":{\"path\":\"x\"}} done")
+            .expect("loose parse");
+        assert_eq!(n, "read_file");
+        assert_eq!(a["path"], "x");
+        assert!(parse_tool_call_loose("no json here").is_none());
     }
 }
