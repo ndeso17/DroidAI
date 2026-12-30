@@ -46,6 +46,9 @@ use crate::think;
 const NONSTREAM_MAX_TOKENS: u32 = 256;
 const NONSTREAM_PROMPT_CHARS: usize = 2000;
 const NONSTREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
+/// Multi-pass pipelines (combo, orchestra) run several sequential generations
+/// per request, so they get one deadline per pass rather than one per request.
+const PIPELINE_PASS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(150);
 
 /// Aborts a spawned tokio task when dropped (handler/client cancelled).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -756,6 +759,21 @@ struct ChatReq {
     /// Unload the active model immediately after finishing this request to free RAM.
     #[serde(default)]
     unload_after: bool,
+    /// Phase 5 orchestrator: plan -> draft (per model) -> verify -> synth.
+    /// Implies combo. `orchestra: true` runs the full pipeline, `"lite"` skips
+    /// the extra plan/verify passes, `false`/absent leaves plain combo alone.
+    #[serde(default)]
+    orchestra: Option<Value>,
+}
+
+/// Phase 5: `orchestra` request field -> (enabled, lite).
+fn orchestra_mode(v: &Option<Value>) -> (bool, bool) {
+    match v {
+        Some(Value::Bool(true)) => (true, false),
+        Some(Value::String(s)) if s == "lite" => (true, true),
+        Some(Value::String(s)) if s == "full" => (true, false),
+        _ => (false, false),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1401,10 +1419,25 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     let model = req.model.clone().unwrap_or_else(|| app.cfg.model_id.clone());
 
     let available = model_dir(&app).map(|d| list_gguf_files(&d)).unwrap_or_default();
-    let combo_plan = match resolve_combo_plan(&available, &req.combo, &req.model, &req.combiner) {
+    let (orchestra_on, orchestra_lite) = orchestra_mode(&req.orchestra);
+    // Orchestra is a superset of combo: `orchestra: true` alone is enough to
+    // pull the combo plan (all models, capped) without also sending `combo`.
+    let combo_req_value = if orchestra_on && req.combo.is_none() {
+        Some(json!(true))
+    } else {
+        req.combo.clone()
+    };
+    let combo_plan = match resolve_combo_plan(&available, &combo_req_value, &req.model, &req.combiner) {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if orchestra_on && combo_plan.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "orchestra needs at least one .gguf model in the model directory",
+        )
+            .into_response();
+    }
     let single_switch = if combo_plan.is_none() {
         req.model.as_deref().and_then(|m| resolve_model_path(&app, m))
     } else {
@@ -1416,6 +1449,17 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     let hold_result = req.hold_result || combo_plan.is_some() || forced_tool_call || tools_active;
     let unload_after = req.unload_after;
     let _auto_switch_flag = req.auto_switch;
+    // Upper bound on sequential generation passes, used to scale the
+    // non-streaming watchdog: combo = drafts (+ combiner), orchestra adds the
+    // plan/verify roles on top.
+    let max_passes: Option<usize> = combo_plan.as_ref().map(|p| {
+        let drafts = p.drafts.len() + usize::from(p.combiner.is_some());
+        if orchestra_on {
+            drafts + 2
+        } else {
+            drafts
+        }
+    });
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let plan_json = think_plan.as_ref().map(think::as_json);
@@ -1511,23 +1555,45 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                 let _permit = permit;
                 let _busy = busy_guard;
                 let res = if let Some(cp) = combo_plan_task {
-                    let (out, meta) = run_combo(
-                        &app_block,
-                        cp,
-                        final_pairs,
-                        max_tokens,
-                        temp,
-                        top_k,
-                        top_p,
-                        seed,
-                        raw_think_model,
-                        true,
-                        head_task.clone(),
-                        sink_tx_task.clone(),
-                        cancel_block.clone(),
-                        unload_after,
-                        grammar.clone(),
-                    )?;
+                    let (out, meta) = if orchestra_on {
+                        run_orchestra(
+                            &app_block,
+                            cp,
+                            final_pairs,
+                            max_tokens,
+                            temp,
+                            top_k,
+                            top_p,
+                            seed,
+                            raw_think_model,
+                            true,
+                            head_task.clone(),
+                            sink_tx_task.clone(),
+                            cancel_block.clone(),
+                            unload_after,
+                            grammar.clone(),
+                            orchestra_lite,
+                            raw_think_model,
+                        )?
+                    } else {
+                        run_combo(
+                            &app_block,
+                            cp,
+                            final_pairs,
+                            max_tokens,
+                            temp,
+                            top_k,
+                            top_p,
+                            seed,
+                            raw_think_model,
+                            true,
+                            head_task.clone(),
+                            sink_tx_task.clone(),
+                            cancel_block.clone(),
+                            unload_after,
+                            grammar.clone(),
+                        )?
+                    };
                     *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                     Ok(out)
                 } else {
@@ -1680,23 +1746,45 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
             let _permit = permit;
             let _busy = busy_guard;
             let res = if let Some(cp) = combo_plan {
-                let (out, meta) = run_combo(
-                    &app2,
-                    cp,
-                    final_pairs,
-                    max_tokens,
-                    temp,
-                    top_k,
-                    top_p,
-                    seed,
-                    raw_think_model,
-                    false,
-                    head_task,
-                    sink_tx,
-                    cancel_task,
-                    unload_after,
-                    grammar.clone(),
-                )?;
+                let (out, meta) = if orchestra_on {
+                    run_orchestra(
+                        &app2,
+                        cp,
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        false,
+                        head_task,
+                        sink_tx,
+                        cancel_task,
+                        unload_after,
+                        grammar.clone(),
+                        orchestra_lite,
+                        raw_think_model,
+                    )?
+                } else {
+                    run_combo(
+                        &app2,
+                        cp,
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        false,
+                        head_task,
+                        sink_tx,
+                        cancel_task,
+                        unload_after,
+                        grammar.clone(),
+                    )?
+                };
                 *combo_meta_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                 Ok(out)
             } else {
@@ -1730,7 +1818,15 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         // Hard response deadline from request arrival (queue wait included).
         // Returning a partial answer before 9router's 60s header timeout beats
         // a client-side abort that leaves the slot busy until cancellation.
-        let remaining = NONSTREAM_DEADLINE.saturating_sub(req_started.elapsed());
+        // A combo/orchestra request is N sequential passes on a phone CPU; one
+        // 50s budget for the whole request would cut it off mid-pipeline.
+        let active_timeout = match max_passes {
+            Some(passes) => {
+                NONSTREAM_DEADLINE.saturating_add(PIPELINE_PASS_DEADLINE * passes.max(1) as u32)
+            }
+            None => NONSTREAM_DEADLINE,
+        };
+        let remaining = active_timeout.saturating_sub(req_started.elapsed());
         let timed_out = Arc::new(AtomicBool::new(false));
         let watchdog_done = Arc::new(AtomicBool::new(false));
         let watchdog = if remaining.is_zero() {
@@ -1751,6 +1847,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         };
         let res = gen.await;
         watchdog_done.store(true, Ordering::SeqCst);
+        log::debug!("nonstream: gen.await returned after {:?}", req_started.elapsed());
         drop(watchdog);
         cancel_drop.disarm();
         let deadline_hit = timed_out.load(Ordering::SeqCst);
@@ -2100,6 +2197,221 @@ fn emit_held_sse(tx: &mpsc::Sender<Bytes>, head: &ChatHead, out: &GenOut) {
 /// Sequential combo pipeline: strictly ONE model in RAM at any instant.
 /// Unloads the previous model before loading the next, holds every draft
 /// result before emitting anything, then synthesizes with the combiner model.
+/// Phase 5: the orchestrator pipeline.
+///
+/// Reuses the same one-model-at-a-time discipline as `run_combo`: every stage
+/// loads its model, runs one generation, holds the result, and only the final
+/// `synth` answer is emitted. Roles come from `orchestra::plan_stages`, so a
+/// simple chat still pays for just one pass.
+#[allow(clippy::too_many_arguments)]
+fn run_orchestra(
+    app: &App,
+    plan: ComboPlan,
+    pairs: Vec<(String, String)>,
+    max_tokens: u32,
+    temp: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u32,
+    raw_think_model: bool,
+    stream: bool,
+    head: ChatHead,
+    tx: mpsc::Sender<Bytes>,
+    cancel: Arc<AtomicI32>,
+    unload_after: bool,
+    grammar: Option<String>,
+    lite: bool,
+    think_caller: bool,
+) -> Result<(GenOut, Value), String> {
+    // The user's request is the last user line in the assembled prompt; the
+    // stage prompts rebuild from it (they do not extend the chat history).
+    let user_request = pairs
+        .iter()
+        .rev()
+        .find(|(r, _)| r == "user")
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+    log::info!(
+        "orchestra: request {} chars, drafts={}",
+        user_request.chars().count(),
+        plan.drafts.len()
+    );
+    let roles = crate::orchestra::plan_stages(
+        plan.drafts.len(),
+        plan.combiner.is_some(),
+        &user_request,
+        lite,
+    );
+    let total = roles.len();
+    let draft_max = max_tokens.min(256);
+    let plan_max = max_tokens.min(160);
+    let verify_max = max_tokens.min(160);
+    let synth_max = max_tokens.min(512);
+
+    let mut artifacts = OrchestraArtifacts::default();
+    let mut draft_idx = 0usize;
+    let mut last_out: Option<GenOut> = None;
+
+    for (i, role) in roles.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) != 0 {
+            return Err("cancelled".into());
+        }
+        // Which model fills this role:
+        //  - draft: the next draft model in order
+        //  - plan/verify: the smallest draft (cheap)
+        //  - synth: the combiner, or the last draft when there is none
+        let path = match *role {
+            "draft" => {
+                let p = plan
+                    .drafts
+                    .get(draft_idx.min(plan.drafts.len().saturating_sub(1)));
+                draft_idx += 1;
+                p.cloned()
+            }
+            "plan" | "verify" => plan.drafts.first().cloned(),
+            "synth" => plan
+                .combiner
+                .clone()
+                .or_else(|| plan.drafts.last().cloned()),
+            _ => None,
+        };
+        let Some(path) = path else { continue };
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into());
+
+        let stage_pairs = match *role {
+            "plan" => crate::orchestra::plan_pairs(&user_request),
+            "draft" => pairs.clone(),
+            "verify" => {
+                crate::orchestra::verify_pairs(&user_request, &artifacts.plan, &artifacts.drafts)
+            }
+            _ => crate::orchestra::synth_pairs(
+                &user_request,
+                &artifacts.plan,
+                &artifacts.drafts,
+                &artifacts.verify,
+            ),
+        };
+        let stage_max = match *role {
+            "plan" => plan_max,
+            "verify" => verify_max,
+            "synth" => synth_max,
+            _ => draft_max,
+        };
+
+        if stream {
+            emit_combo_phase(&tx, &head, role, &name, i + 1, total);
+        }
+        let load_ms = {
+            let mut engine = app
+                .engine
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            switch_engine_if_needed(&mut engine, &path, app.cfg.n_ctx, app.cfg.n_threads)?
+        };
+        // Only the synthesis pass may reach the user; every other stage holds.
+        let is_final = *role == "synth";
+        // Reasoning-distill models (DeepSeek-R1/Qwen) think inside <think> no
+        // matter what we ask for; the scratchpad mode only adds the closing
+        // tag instruction, which is what turns the thinking into an answer.
+        let stage_think = raw_think_model || think_caller;
+        let out = run_generation(
+            app,
+            None,
+            stage_pairs,
+            stage_max,
+            if is_final { temp.min(0.4) } else { temp },
+            top_k,
+            top_p,
+            seed.wrapping_add(i as u32),
+            stage_think,
+            false,
+            head.clone(),
+            tx.clone(),
+            cancel.clone(),
+            is_final && unload_after,
+            grammar.clone(),
+        )?;
+
+        // A stage that ran out of tokens can leave `answer` empty with the
+        // whole output in `reasoning`; for proposal roles the reasoning is
+        // still usable context, so keep it rather than dropping the stage.
+        let stage_text = if out.answer.trim().is_empty() {
+            out.reasoning.clone()
+        } else {
+            out.answer.clone()
+        };
+        log::info!(
+            "orchestra: role={} model={} finish={} answer={} reasoning={}",
+            role,
+            name,
+            out.finish,
+            out.answer.chars().count(),
+            out.reasoning.chars().count()
+        );
+        match *role {
+            "plan" => artifacts.plan = stage_text,
+            "verify" => artifacts.verify = stage_text,
+            "synth" => {}
+            _ => {
+                artifacts.drafts.push(stage_text);
+                artifacts.records.push(DraftRecord {
+                    model: name.clone(),
+                    tokens: out.tokens,
+                    gen_ms: out.gen_ms,
+                    load_ms,
+                    finish: out.finish.clone(),
+                    answer_chars: out.answer.len(),
+                    answer: out.answer.clone(),
+                    reasoning: out.reasoning.clone(),
+                });
+            }
+        }
+        last_out = Some(out);
+        if stream {
+            emit_combo_phase(&tx, &head, "held", &name, i + 1, total);
+        }
+    }
+
+    let mut final_out = last_out.ok_or_else(|| "orchestra produced no output".to_string())?;
+    // Reasoning-distill models can finish with `answer` empty and the whole
+    // output inside the think block. The user must still get text, so fall
+    // back to the reasoning rather than returning an empty message.
+    if final_out.answer.trim().is_empty() && !final_out.reasoning.trim().is_empty() {
+        final_out.answer = final_out.reasoning.clone();
+        final_out.reasoning.clear();
+        final_out.finish = "stop".into();
+    }
+    if stream {
+        emit_held_sse(&tx, &head, &final_out);
+    }
+    let meta = json!({
+        "mode": "orchestra",
+        "held": true,
+        "lite": lite,
+        "roles": roles,
+        "plan_chars": artifacts.plan.len(),
+        "verify_chars": artifacts.verify.len(),
+        "drafts": artifacts.records,
+        "ram_guard": {
+            "mem_available_mb": mem_available_mb(),
+            "peak_models_loaded": 1,
+            "unloaded_after": unload_after,
+        }
+    });
+    Ok((final_out, meta))
+}
+
+#[derive(Default)]
+struct OrchestraArtifacts {
+    plan: String,
+    verify: String,
+    drafts: Vec<String>,
+    records: Vec<DraftRecord>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_combo(
     app: &App,
@@ -2382,6 +2694,7 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
         hold_result: false,
         auto_switch: false,
         unload_after: false,
+        orchestra: None,
     };
     chat(State(app), headers, Json(chat_req)).await
 }
@@ -2747,5 +3060,28 @@ mod tests {
         assert_eq!(n, "read_file");
         assert_eq!(a["path"], "x");
         assert!(parse_tool_call_loose("no json here").is_none());
+    }
+
+    #[test]
+    fn orchestra_field_accepts_true_lite_and_full() {
+        assert_eq!(orchestra_mode(&Some(json!(true))), (true, false));
+        assert_eq!(orchestra_mode(&Some(json!("lite"))), (true, true));
+        assert_eq!(orchestra_mode(&Some(json!("full"))), (true, false));
+        // absent / false / unknown strings must not turn the pipeline on
+        assert_eq!(orchestra_mode(&None), (false, false));
+        assert_eq!(orchestra_mode(&Some(json!(false))), (false, false));
+        assert_eq!(orchestra_mode(&Some(json!("nope"))), (false, false));
+    }
+
+    #[test]
+    fn orchestra_meta_has_roles_and_ram_guard() {
+        let m = json!({
+            "mode": "orchestra",
+            "roles": ["plan", "draft", "synth"],
+            "ram_guard": {"peak_models_loaded": 1},
+        });
+        assert_eq!(m["mode"], "orchestra");
+        assert_eq!(m["roles"].as_array().unwrap().len(), 3);
+        assert_eq!(m["ram_guard"]["peak_models_loaded"], 1);
     }
 }

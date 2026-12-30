@@ -83,7 +83,7 @@ pub fn extract_constraints(text: &str) -> Vec<String> {
 
 pub fn split_questions(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in text.split(|c| c == '?' || c == '?' || c == '\n') {
+    for part in text.split(['?', '\u{FF1F}', '\n']) {
         let p = part.trim();
         if p.len() < 6 {
             continue;

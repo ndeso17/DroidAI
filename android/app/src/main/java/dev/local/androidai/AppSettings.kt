@@ -78,6 +78,9 @@ class AppSettings(private val ctx: Context) {
     var comboUnloadAfter by mutableStateOf(prefs.getBoolean("combo_unload_after", false))
     var comboModels by mutableStateOf(prefs.getString("combo_models", "") ?: "") // CSV filenames; empty = auto
     var comboCombiner by mutableStateOf(prefs.getString("combo_combiner", "") ?: "") // empty = auto (last)
+    // Phase 5 orchestrator: plan -> draft (per model) -> verify -> synth.
+    var orchestraEnabled by mutableStateOf(prefs.getBoolean("orchestra_enabled", false))
+    var orchestraLite by mutableStateOf(prefs.getBoolean("orchestra_lite", false))
 
     fun comboModelList(): List<String> =
         comboModels.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -105,6 +108,8 @@ class AppSettings(private val ctx: Context) {
             .putBoolean("combo_unload_after", comboUnloadAfter)
             .putString("combo_models", comboModels)
             .putString("combo_combiner", comboCombiner)
+            .putBoolean("orchestra_enabled", orchestraEnabled)
+            .putBoolean("orchestra_lite", orchestraLite)
             .apply()
         ChatClient.apiKey = apiKey
     }
