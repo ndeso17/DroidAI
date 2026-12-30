@@ -81,6 +81,8 @@ class AppSettings(private val ctx: Context) {
     // Phase 5 orchestrator: plan -> draft (per model) -> verify -> synth.
     var orchestraEnabled by mutableStateOf(prefs.getBoolean("orchestra_enabled", false))
     var orchestraLite by mutableStateOf(prefs.getBoolean("orchestra_lite", false))
+    // Copy finished downloads/imports into /sdcard/AI (needs all-files access).
+    var modelsSharedDir by mutableStateOf(prefs.getBoolean("models_shared_dir", false))
 
     fun comboModelList(): List<String> =
         comboModels.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -110,6 +112,7 @@ class AppSettings(private val ctx: Context) {
             .putString("combo_combiner", comboCombiner)
             .putBoolean("orchestra_enabled", orchestraEnabled)
             .putBoolean("orchestra_lite", orchestraLite)
+            .putBoolean("models_shared_dir", modelsSharedDir)
             .apply()
         ChatClient.apiKey = apiKey
     }

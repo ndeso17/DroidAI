@@ -38,6 +38,20 @@ object EngineFiles {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
             Environment.isExternalStorageManager()
 
+    /**
+     * Shared folder that downloaded/imported models are copied into, or null
+     * when that is not possible. `/sdcard/AI` is only writable with the
+     * all-files-access grant; without it downloads stay in the app dir.
+     * `writeShared` is the user's opt-in (Settings -> Models), off by default
+     * so an existing install keeps its files where they already are.
+     */
+    fun sharedWriteDir(writeShared: Boolean): File? {
+        if (!writeShared || !hasAllFilesAccess()) return null
+        val dir = File("/storage/emulated/0/AI")
+        if (!dir.isDirectory && !dir.mkdirs()) return null
+        return if (dir.canWrite()) dir else null
+    }
+
     /** Resolve a model filename to its file, app dir first, then shared dirs. */
     fun resolve(ctx: Context, filename: String): File? {
         if (filename.isBlank() || filename.contains('/') || filename.contains('\\')) return null

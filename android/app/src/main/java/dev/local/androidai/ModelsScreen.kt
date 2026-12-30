@@ -30,6 +30,8 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -61,6 +63,7 @@ private enum class ModelFilter(val label: String) {
 fun ModelsTab(
     models: ModelManager,
     engine: EngineController,
+    settings: AppSettings,
     scope: CoroutineScope,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -215,6 +218,37 @@ fun ModelsTab(
                 }
             }
         }
+        // Copy finished downloads/imports into /sdcard/AI so they are visible
+        // outside the app; needs the all-files grant (scoped storage otherwise
+        // keeps them in Android/data).
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp)
+                .background(P.bgInput, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Simpan ke /sdcard/AI", color = P.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    if (allFilesGranted) "Model selesai download dipindahkan ke folder AI"
+                    else "Butuh akses folder AI (izinkan dulu)",
+                    color = P.textD, fontSize = 11.sp,
+                )
+            }
+            Switch(
+                checked = settings.modelsSharedDir,
+                onCheckedChange = {
+                    settings.modelsSharedDir = it
+                    settings.save()
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = androidx.compose.ui.graphics.Color.White,
+                    checkedTrackColor = AppColors.accent,
+                ),
+            )
+        }
         val imp = models.importState
         if (imp != null && (imp.active || imp.error.isNotEmpty())) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -289,9 +323,12 @@ fun ModelsTab(
                     Spacer(Modifier.height(6.dp))
                 }
                 Text(
-                    "Model hasil download dan import masuk ke ${models.modelsDir.absolutePath}. " +
-                        "Model di /sdcard/AI dan /sdcard/Download juga terbaca kalau akses folder AI diizinkan, " +
-                        "dan dimuat langsung dari sana tanpa disalin.",
+                    if (settings.modelsSharedDir && allFilesGranted)
+                        "Model hasil download dan import dipindahkan ke /sdcard/AI setelah selesai."
+                    else
+                        "Model hasil download dan import masuk ke ${models.modelsDir.absolutePath}. " +
+                            "Model di /sdcard/AI dan /sdcard/Download juga terbaca kalau akses folder AI diizinkan, " +
+                            "dan dimuat langsung dari sana tanpa disalin.",
                     color = P.textD,
                     fontSize = 11.sp,
                     textAlign = TextAlign.Start,

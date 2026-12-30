@@ -79,6 +79,12 @@ class DownloadState(totalBytes: Long) {
  * read without a permission prompt.
  */
 class ModelManager(private val ctx: Context) {
+    /**
+     * When true (and all-files access is granted), a finished download/import
+     * is moved into `/sdcard/AI` so the file is visible outside the app.
+     * Off by default: scoped storage keeps downloads in the app's own dir.
+     */
+    var writeShared: Boolean = false
 
     val catalog = mutableStateListOf<ModelInfo>()
     val downloaded = mutableStateListOf<String>()          // filenames on disk
@@ -227,6 +233,7 @@ class ModelManager(private val ctx: Context) {
                 if (!hasGgufMagic(part)) throw IOException("header GGUF tidak valid")
                 val dest = File(modelsDir, filename)
                 if (!part.renameTo(dest)) throw IOException("gagal menyimpan model")
+                moveToShared(dest)
                 state.active = false
                 scanDownloaded()
             } catch (e: Exception) {
@@ -318,7 +325,8 @@ class ModelManager(private val ctx: Context) {
                     if (!part.renameTo(file)) {
                         throw IOException("could not move finished download into place")
                     }
-                    if (!downloaded.contains(model.filename)) downloaded.add(model.filename)
+                    moveToShared(file)
+                    scanDownloaded()
                 }
                 // Cancelled: keep the .part so the next download resumes.
             } catch (e: Exception) {
@@ -332,6 +340,37 @@ class ModelManager(private val ctx: Context) {
                 jobs.remove(model.filename)
                 calls.remove(model.filename)
             }
+        }
+    }
+
+    /**
+     * Move a finished model from the app dir into `/sdcard/AI` when the user
+     * opted in and the grant allows writing there. Copies (not rename) because
+     * the two paths are on different storage mounts; the source is deleted only
+     * after the copy is verified, so a failure never loses the model.
+     */
+    private fun moveToShared(file: File): File {
+        val dir = EngineFiles.sharedWriteDir(writeShared) ?: return file
+        val dest = File(dir, file.name)
+        if (dest.exists()) return file // never overwrite the user's copy
+        return try {
+            val tmp = File(dir, file.name + ".part")
+            file.inputStream().use { ins ->
+                FileOutputStream(tmp).use { out -> ins.copyTo(out, 1 shl 20) }
+            }
+            if (tmp.length() != file.length() || !hasGgufMagic(tmp)) {
+                tmp.delete()
+                return file
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.delete()
+                return file
+            }
+            file.delete()
+            dest
+        } catch (e: Exception) {
+            android.util.Log.w("android-ai", "move to shared dir failed: ${e.message}")
+            file
         }
     }
 

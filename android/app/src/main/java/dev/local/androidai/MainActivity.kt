@@ -105,6 +105,9 @@ private fun App(ctx: android.content.Context) {
     val store = remember { ChatStore(ctx, settings) }
     val engine = remember { EngineController(ctx, settings) }
     val models = remember { ModelManager(ctx) }
+    // Keep the manager's shared-dir opt-in in step with the setting (it is a
+    // plain field, read on the IO thread that finishes a download).
+    LaunchedEffect(settings.modelsSharedDir) { models.writeShared = settings.modelsSharedDir }
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     var tab by remember { mutableStateOf(Tab.Chat) }
@@ -196,6 +199,7 @@ private fun App(ctx: android.content.Context) {
                     Tab.Models -> ModelsTab(
                         models = models,
                         engine = engine,
+                        settings = settings,
                         scope = scope,
                         onOpenSettings = { tab = Tab.Settings },
                         modifier = Modifier.weight(1f),
