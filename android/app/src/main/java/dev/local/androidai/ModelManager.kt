@@ -154,13 +154,7 @@ class ModelManager(private val ctx: Context) {
         for (dir in EngineFiles.allModelDirs(ctx)) {
             // Shared dirs return null until all-files access is granted.
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", true) }
-                ?.sortedBy { it.name }
-            android.util.Log.i(
-                "android-ai",
-                "scan ${dir.absolutePath}: ${files?.size ?: -1} gguf (allFilesAccess=" +
-                    EngineFiles.hasAllFilesAccess() + ", read=" + dir.canRead() + ")",
-            )
-            if (files == null) continue
+                ?.sortedBy { it.name } ?: continue
             for (f in files) {
                 if (!seen.add(f.name)) continue
                 downloaded.add(f.name)
@@ -239,9 +233,13 @@ class ModelManager(private val ctx: Context) {
                 if (!hasGgufMagic(part)) throw IOException("header GGUF tidak valid")
                 val dest = File(modelsDir, filename)
                 if (!part.renameTo(dest)) throw IOException("gagal menyimpan model")
-                moveToShared(dest)
+                val landed = moveToShared(dest)
                 state.active = false
                 scanDownloaded()
+                if (landed != dest && landed.isFile) {
+                    if (!downloaded.contains(landed.name)) downloaded.add(landed.name)
+                    externalPaths[landed.name] = landed.absolutePath
+                }
             } catch (e: Exception) {
                 importState?.active = false
                 importState?.error = e.message ?: e.toString()
@@ -331,8 +329,15 @@ class ModelManager(private val ctx: Context) {
                     if (!part.renameTo(file)) {
                         throw IOException("could not move finished download into place")
                     }
-                    moveToShared(file)
+                    val landed = moveToShared(file)
                     scanDownloaded()
+                    // FUSE can still hide a file that was just created, so the
+                    // scan above may not see it yet. The move verified size and
+                    // magic, so add it by hand to keep the UI in step.
+                    if (landed != file && landed.isFile) {
+                        if (!downloaded.contains(landed.name)) downloaded.add(landed.name)
+                        externalPaths[landed.name] = landed.absolutePath
+                    }
                 }
                 // Cancelled: keep the .part so the next download resumes.
             } catch (e: Exception) {
