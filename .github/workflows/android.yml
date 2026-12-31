@@ -1,0 +1,137 @@
+name: Android APK
+
+# Build the debug APK entirely in CI: llama.cpp (arm64), RustXNG, the Rust
+# engine, then Gradle. Local builds need an NDK + cross-compiled llama.cpp +
+# cross-compiled RustXNG on the machine; this job reproduces exactly that.
+#
+# Pinned versions live in `env` - bump LLAMA_REF / RUSTXNG_REF with the NDK and
+# model deps, otherwise the APK and the phone's jniLibs drift apart silently.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "muse/**"]
+    paths:
+      - "src/**"
+      - "csrc/**"
+      - "android/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "csrc/**"
+      - "android/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+env:
+  CARGO_TERM_COLOR: always
+  LLAMA_REPO: https://github.com/ggml-org/llama.cpp
+  LLAMA_REF: b13721
+  RUSTXNG_REPO: https://github.com/RustXNG/RustXNG
+  RUSTXNG_REF: 6603b826d38347ad80333969b77a00da71482551
+  NDK_VERSION: 28.2.13676358
+  AI_ANDROID_API: "26"
+  ANDROID_ABI: arm64-v8a
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo --version && rustc --version
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 ndk;${{ env.NDK_VERSION }} cmake;3.22.1"
+
+      - name: Cross toolchain env
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # ring's build script looks for a clang name without the API level.
+          WRAP="$RUNNER_TEMP/ndk-wrap"
+          mkdir -p "$WRAP"
+          for f in clang clang++; do
+            ln -sf "$BIN/aarch64-linux-android${AI_ANDROID_API}-${f}" "$WRAP/aarch64-linux-android-${f}"
+          done
+          {
+            echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android${AI_ANDROID_API}-clang"
+            echo "CXX_aarch64_linux_android=$BIN/aarch64-linux-android${AI_ANDROID_API}-clang++"
+            echo "AR_aarch64_linux_android=$BIN/llvm-ar"
+            echo "CC_aarch64-linux-android=$BIN/aarch64-linux-android${AI_ANDROID_API}-clang"
+            echo "CXX_aarch64-linux-android=$BIN/aarch64-linux-android${AI_ANDROID_API}-clang++"
+            echo "AR_aarch64-linux-android=$BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android${AI_ANDROID_API}-clang"
+          } >> "$GITHUB_ENV"
+          echo "$WRAP" >> "$GITHUB_PATH"
+
+      - name: Build llama.cpp for ${{ env.ANDROID_ABI }}
+        run: |
+          git clone --depth 1 --branch "$LLAMA_REF" "$LLAMA_REPO" "$RUNNER_TEMP/llama.cpp"
+          echo "LLAMA_SRC=$RUNNER_TEMP/llama.cpp" >> "$GITHUB_ENV"
+          echo "LLAMA_LIB_DIR=$RUNNER_TEMP/llama.cpp/build/bin" >> "$GITHUB_ENV"
+          cmake -S "$RUNNER_TEMP/llama.cpp" -B "$RUNNER_TEMP/llama.cpp/build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" -DANDROID_PLATFORM="android-$AI_ANDROID_API" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=OFF -DGGML_CCACHE=OFF \
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build "$RUNNER_TEMP/llama.cpp/build" --target llama -j "$(nproc)"
+          ls -l "$RUNNER_TEMP/llama.cpp/build/bin"/*.so
+
+      - name: Build RustXNG
+        run: |
+          git clone --filter=blob:none "$RUSTXNG_REPO" "$RUNNER_TEMP/RustXNG"
+          git -C "$RUNNER_TEMP/RustXNG" checkout "$RUSTXNG_REF"
+          cargo build --release --target aarch64-linux-android --manifest-path "$RUNNER_TEMP/RustXNG/Cargo.toml" --bin rustxng
+          echo "RUSTXNG_BIN=$RUNNER_TEMP/RustXNG/target/aarch64-linux-android/release/rustxng" >> "$GITHUB_ENV"
+
+      - name: Build libandroid_ai.so
+        run: cargo build --release --target aarch64-linux-android --lib
+
+      - name: Stage jniLibs
+        run: |
+          JNI=android/app/src/main/jniLibs/$ANDROID_ABI
+          mkdir -p "$JNI"
+          install -m644 target/aarch64-linux-android/release/libandroid_ai.so "$JNI/"
+          for f in libllama.so libggml.so libggml-base.so libggml-cpu.so; do
+            install -m644 "$LLAMA_LIB_DIR/$f" "$JNI/"
+          done
+          # Android only extracts+chmods files named lib*.so, so the binary is disguised.
+          install -m755 "$RUSTXNG_BIN" "$JNI/librustxng.so"
+          ls -lh "$JNI"
+
+      - name: Gradle assembleDebug
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14

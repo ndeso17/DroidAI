@@ -176,6 +176,8 @@ class ChatStore(private val ctx: Context, val settings: AppSettings) {
                 combiner = settings.comboCombiner,
                 holdResult = settings.comboHoldResult,
                 unloadAfter = settings.comboUnloadAfter,
+                orchestra = settings.orchestraEnabled,
+                orchestraLite = settings.orchestraLite,
             ).collect { d ->
                 if (!isActive) {
                     // Stop was pressed: leave the history alone from here on.

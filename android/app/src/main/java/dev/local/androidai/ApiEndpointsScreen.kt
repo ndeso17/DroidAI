@@ -66,7 +66,17 @@ fun ApiEndpointsScreen(engine: EngineController, onBack: () -> Unit) {
         // lookup and the request.
         scope.launch(Dispatchers.IO) {
             val port = engine.port
-            val body = ChatClient.getText(port, path)
+            val body = if (path == "/v1/tools/run") {
+                ChatClient.postJson(
+                    port,
+                    path,
+                    "{\"model\":\"local\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," +
+                        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"noop\",\"parameters\":{\"type\":\"object\"}}}]," +
+                        "\"max_tokens\":32}",
+                )?.toString()
+            } else {
+                ChatClient.getText(port, path)
+            }
             withContext(Dispatchers.Main) {
                 testing = ""
                 result = if (body == null) "No response from 127.0.0.1:$port$path"
@@ -190,10 +200,12 @@ fun ApiEndpointsScreen(engine: EngineController, onBack: () -> Unit) {
                 "GET" to "/v1/models/${engine.modelFile.ifBlank { "local" }}",
                 "POST" to "/v1/chat/completions",
                 "POST" to "/v1/completions",
+                "POST" to "/v1/think",
+                "POST" to "/v1/tools/run",
                 "POST" to "/api/load",
                 "POST" to "/api/unload",
                 "GET" to "/api/state",
-                "POST" to "/api/search",
+                "GET" to "/api/search?q=halo",
             ).forEach { (method, path) ->
                 EndpointRow(
                     method = method,

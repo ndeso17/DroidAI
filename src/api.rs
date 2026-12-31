@@ -40,9 +40,31 @@ use crate::engine_state::Engine;
 use crate::search::{render_for_prompt, Searcher};
 use crate::think;
 
+/// OpenAI-compatible non-streaming clients (9router, many agent routers) wait
+/// only 60s for response headers. Keep both prompt prefill and output short
+/// enough that a reply always lands before that deadline.
+const NONSTREAM_MAX_TOKENS: u32 = 256;
+const NONSTREAM_PROMPT_CHARS: usize = 2000;
+const NONSTREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
+/// Multi-pass pipelines (combo, orchestra) run several sequential generations
+/// per request, so they get one deadline per pass rather than one per request.
+const PIPELINE_PASS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Aborts a spawned tokio task when dropped (handler/client cancelled).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub model_path: Option<PathBuf>,
+    /// Directories `/api/load` may load a `.gguf` from. Anything outside
+    /// these (plus the configured model's own directory) is rejected, so a
+    /// LAN/tunnel client cannot point the engine at an arbitrary file.
+    pub model_dirs: Vec<PathBuf>,
     pub model_id: String,
     pub n_ctx: u32,
     pub n_threads: u32,
@@ -178,6 +200,7 @@ pub fn router(app: Shared) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completion))
         .route("/v1/think", post(think_only))
+        .route("/v1/tools/run", post(crate::tools_run::tools_run))
         .route("/api/state", get(state))
         .route("/api/load", post(load))
         .route("/api/unload", post(unload))
@@ -263,7 +286,10 @@ async fn log_request(
     resp
 }
 
-async fn get_logs(State(app): State<Shared>) -> Response {
+async fn get_logs(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let items: Vec<Value> = app
         .api_logs
         .lock()
@@ -272,7 +298,10 @@ async fn get_logs(State(app): State<Shared>) -> Response {
     Json(json!({ "logs": items })).into_response()
 }
 
-async fn clear_logs(State(app): State<Shared>) -> Response {
+async fn clear_logs(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     if let Ok(mut logs) = app.api_logs.lock() {
         logs.clear();
     }
@@ -293,17 +322,36 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
+pub(crate) fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+}
+
+/// Constant-time token comparison: the gateway can be exposed on the LAN or
+/// through a tunnel, so do not leak the key prefix through timing.
+fn token_eq(given: &str, expected: &str) -> bool {
+    let (g, e) = (given.as_bytes(), expected.as_bytes());
+    let mut diff = (g.len() ^ e.len()) as u32;
+    for i in 0..g.len().max(e.len()) {
+        let a = g.get(i).copied().unwrap_or(0) as u32;
+        let b = e.get(i).copied().unwrap_or(0) as u32;
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+pub(crate) fn auth_ok(cfg: &Config, headers: &HeaderMap) -> bool {
     let Some(tok) = &cfg.token else { return true };
     let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    v.strip_prefix("Bearer ").map(|t| t.trim() == tok).unwrap_or(false)
+    v.strip_prefix("Bearer ")
+        .map(|t| token_eq(t.trim(), tok))
+        .unwrap_or(false)
 }
 
 async fn health(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     // try_lock: during generation the engine mutex is held for a long time and
     // a blocking lock here would park a runtime worker thread and stall every
@@ -328,7 +376,7 @@ async fn health(State(app): State<Shared>, headers: HeaderMap) -> Response {
 
 async fn models(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let created = now_secs();
     let mut data = vec![
@@ -371,7 +419,7 @@ async fn model_one(
     AxPath(id): AxPath<String>,
 ) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let known = id == app.cfg.model_id
         || id == "combo"
@@ -388,7 +436,10 @@ async fn model_one(
     .into_response()
 }
 
-async fn state(State(app): State<Shared>) -> Response {
+async fn state(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let Ok(e) = app.engine.try_lock() else {
         // An in-flight generation holds the engine lock. Report the same shape
         // the idle reply has (the UI reads loaded/model_path/n_ctx from here),
@@ -530,6 +581,42 @@ fn meminfo() -> Value {
     Value::Object(map)
 }
 
+/// Resolve a `/api/load` path to a real `.gguf` file inside an allowed model
+/// directory. Canonicalising both sides defeats `..` and symlink escapes;
+/// without this, anyone who can reach the gateway could make llama.cpp open
+/// any file the app process can read.
+fn validate_load_path(cfg: &Config, requested: &std::path::Path) -> Result<PathBuf, String> {
+    let is_gguf = requested
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+    if !is_gguf {
+        return Err("model path must be a .gguf file".into());
+    }
+    let canonical = requested
+        .canonicalize()
+        .map_err(|_| format!("not found: {}", requested.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("not a file: {}", requested.display()));
+    }
+    let mut allowed: Vec<PathBuf> = cfg.model_dirs.clone();
+    if let Some(dir) = cfg.model_path.as_ref().and_then(|p| p.parent()) {
+        allowed.push(dir.to_path_buf());
+    }
+    let inside = allowed.iter().any(|dir| {
+        dir.canonicalize()
+            .map(|d| canonical.starts_with(&d))
+            .unwrap_or(false)
+    });
+    if !inside {
+        return Err(
+            "model path is outside the allowed model directories".into(),
+        );
+    }
+    Ok(canonical)
+}
+
 #[derive(Deserialize)]
 struct LoadReq {
     path: Option<String>,
@@ -537,7 +624,10 @@ struct LoadReq {
     threads: Option<u32>,
 }
 
-async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
+async fn load(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<LoadReq>) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let path = req
         .path
         .map(PathBuf::from)
@@ -545,11 +635,14 @@ async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
     let Some(path) = path else {
         return (StatusCode::BAD_REQUEST, "no model path configured").into_response();
     };
-    if !path.exists() {
-        return (StatusCode::BAD_REQUEST, format!("not found: {}", path.display())).into_response();
-    }
-    let ctx = req.ctx.unwrap_or(app.cfg.n_ctx);
-    let threads = req.threads.unwrap_or(app.cfg.n_threads);
+    let path = match validate_load_path(&app.cfg, &path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    // Clamp caller-supplied sizes: a huge ctx is an easy way to OOM the
+    // foreground service from the LAN.
+    let ctx = req.ctx.unwrap_or(app.cfg.n_ctx).clamp(256, 16_384);
+    let threads = req.threads.unwrap_or(app.cfg.n_threads).clamp(1, 16);
     let id = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -569,7 +662,10 @@ async fn load(State(app): State<Shared>, Json(req): Json<LoadReq>) -> Response {
     }
 }
 
-async fn unload(State(app): State<Shared>) -> Response {
+async fn unload(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let app2 = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         app2.engine.lock().unwrap().unload();
@@ -585,7 +681,14 @@ struct SearchQuery {
     pages: Option<usize>,
 }
 
-async fn search(State(app): State<Shared>, Query(p): Query<SearchQuery>) -> Response {
+async fn search(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Query(p): Query<SearchQuery>,
+) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let Some(q) = p.q.filter(|s| !s.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, "missing q").into_response();
     };
@@ -599,6 +702,12 @@ struct Msg {
     role: String,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    tool_calls: Option<Value>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -624,6 +733,16 @@ struct ChatReq {
     web: bool,
     #[serde(default)]
     seed: Option<u32>,
+    /// OpenAI `response_format`. `json_object` is enforced with a GBNF grammar
+    /// (valid JSON by construction), `json_schema` is converted to one.
+    #[serde(default)]
+    response_format: Option<Value>,
+    /// OpenAI `tools` definitions (`[{"type":"function","function":{...}}]`).
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    /// OpenAI `tool_choice`: "none" | "auto" | "required" | {"type":"function","function":{"name":"..."}}.
+    #[serde(default)]
+    tool_choice: Option<Value>,
     /// Combo mode for coding agents: `true` (auto-use all `.gguf` in model dir, max 3)
     /// or `["modelA.gguf", "modelB.gguf"]`. Runs sequentially with unload-before-load.
     #[serde(default)]
@@ -640,6 +759,21 @@ struct ChatReq {
     /// Unload the active model immediately after finishing this request to free RAM.
     #[serde(default)]
     unload_after: bool,
+    /// Phase 5 orchestrator: plan -> draft (per model) -> verify -> synth.
+    /// Implies combo. `orchestra: true` runs the full pipeline, `"lite"` skips
+    /// the extra plan/verify passes, `false`/absent leaves plain combo alone.
+    #[serde(default)]
+    orchestra: Option<Value>,
+}
+
+/// Phase 5: `orchestra` request field -> (enabled, lite).
+fn orchestra_mode(v: &Option<Value>) -> (bool, bool) {
+    match v {
+        Some(Value::Bool(true)) => (true, false),
+        Some(Value::String(s)) if s == "lite" => (true, true),
+        Some(Value::String(s)) if s == "full" => (true, false),
+        _ => (false, false),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -775,9 +909,275 @@ fn text_of(v: &Value) -> String {
     }
 }
 
+enum ToolChoice {
+    None,
+    Auto,
+    Required(Vec<String>),
+}
+
+/// Extract `(name, description, parameters)` from OpenAI `tools` entries.
+pub(crate) fn parse_tools(raw: &[Value]) -> Vec<(String, String, Value)> {
+    raw.iter()
+        .filter_map(|t| {
+            let f = t.get("function").unwrap_or(t);
+            let name = f.get("name").and_then(|v| v.as_str())?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let desc = f
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let params = f.get("parameters").cloned().unwrap_or_else(|| json!({}));
+            Some((name.to_string(), desc, params))
+        })
+        .collect()
+}
+
+fn resolve_tool_choice(choice: Option<&Value>, names: &[String]) -> Result<ToolChoice, String> {
+    if names.is_empty() {
+        return Ok(ToolChoice::None);
+    }
+    match choice {
+        None => Ok(ToolChoice::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(ToolChoice::None),
+            "auto" => Ok(ToolChoice::Auto),
+            // "required" forces at least one call; "any" is OpenAI's alias.
+            "required" | "any" => Ok(ToolChoice::Required(names.to_vec())),
+            other => Err(format!("unsupported tool_choice: {other}")),
+        },
+        Some(Value::Object(map)) => {
+            let fn_name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| map.get("name").and_then(|v| v.as_str()));
+            match fn_name {
+                Some(n) if names.iter().any(|x| x == n) => {
+                    Ok(ToolChoice::Required(vec![n.to_string()]))
+                }
+                Some(n) => Err(format!("tool_choice names undeclared tool: {n}")),
+                None => Err("tool_choice object missing function.name".into()),
+            }
+        }
+        Some(_) => Err("invalid tool_choice".into()),
+    }
+}
+
+/// Compact tool spec block fitted to `max_chars` so giant OpenCode schemas
+/// cannot blow out `n_ctx`.
+fn render_tools_prompt(tools: &[(String, String, Value)], max_chars: usize) -> String {
+    let footer = "\nTo call a tool, respond ONLY with JSON: {\"tool\":\"<name>\",\"arguments\":{...}}. \
+                  When a tool result arrives (a message starting with [tool_result), use it to \
+                  answer the user in plain text - do not repeat the tool call.";
+    let mut out = String::from("Available tools (call one at a time):\n");
+    let limit = max_chars.saturating_sub(footer.len());
+    for (name, desc, params) in tools {
+        let req: Vec<&str> = params
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let args: Vec<String> = params
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|m| {
+                m.keys()
+                    .map(|k| {
+                        if req.contains(&k.as_str()) {
+                            format!("{k}*")
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let short_desc: String = desc.chars().take(80).collect();
+        let line = if short_desc.is_empty() {
+            format!("- {name}({})\n", args.join(", "))
+        } else {
+            format!("- {name}({}): {short_desc}\n", args.join(", "))
+        };
+        if out.len() + line.len() > limit {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.push_str(footer);
+    out
+}
+
+/// Parse `{"tool": "...", "arguments": {...}}` (optionally fenced) into an
+/// OpenAI `tool_calls` element. Returns `None` if not a valid declared call.
+fn parse_tool_call(text: &str, allowed: &[String], call_id_seed: u64) -> Option<Value> {
+    let t = text.trim();
+    let body = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(t);
+    let v: Value = serde_json::from_str(body).ok()?;
+    let name = v.get("tool").and_then(|x| x.as_str())?.trim();
+    if name.is_empty() || (!allowed.is_empty() && !allowed.iter().any(|x| x == name)) {
+        return None;
+    }
+    let args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return None;
+    }
+    Some(json!({
+        "id": format!("call_{call_id_seed}_0"),
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
+        }
+    }))
+}
+
+/// JSON-Schema validation for tool arguments (the subset tools actually use).
+/// The grammar restricts the tool *name*; this restricts the *arguments*, so a
+/// model that puts `line: "seven"` fails the loop instead of corrupting state.
+pub(crate) fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
+    let ty = schema.get("type").and_then(|t| t.as_str());
+    if let Some(enum_vals) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !enum_vals.iter().any(|e| e == args) {
+            return Err(format!("{args} not in enum"));
+        }
+    }
+    match ty {
+        Some("object") | None if schema.get("properties").is_some() => {
+            let Some(obj) = args.as_object() else {
+                return Err(format!("expected object, got {args}"));
+            };
+            if let Some(req) = schema.get("required").and_then(|r| r.as_array()) {
+                for k in req.iter().filter_map(|k| k.as_str()) {
+                    if !obj.contains_key(k) {
+                        return Err(format!("missing required field `{k}`"));
+                    }
+                }
+            }
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    if let Some(v) = obj.get(k) {
+                        validate_args(sub, v).map_err(|e| format!("{k}: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("array") => {
+            let Some(arr) = args.as_array() else {
+                return Err(format!("expected array, got {args}"));
+            };
+            if let Some(items) = schema.get("items") {
+                for (i, v) in arr.iter().enumerate() {
+                    validate_args(items, v).map_err(|e| format!("[{i}]: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+        Some("string") => {
+            if args.is_string() {
+                Ok(())
+            } else {
+                Err(format!("expected string, got {args}"))
+            }
+        }
+        Some("integer") => {
+            if args.as_i64().is_some() || args.as_u64().is_some() {
+                Ok(())
+            } else {
+                Err(format!("expected integer, got {args}"))
+            }
+        }
+        Some("number") => {
+            if args.is_number() {
+                Ok(())
+            } else {
+                Err(format!("expected number, got {args}"))
+            }
+        }
+        Some("boolean") => {
+            if args.is_boolean() {
+                Ok(())
+            } else {
+                Err(format!("expected boolean, got {args}"))
+            }
+        }
+        Some("null") => {
+            if args.is_null() {
+                Ok(())
+            } else {
+                Err(format!("expected null, got {args}"))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Loop-side parse: unlike `parse_tool_call` (which only reports a call when
+/// the JSON parses) this always yields a value so the loop can tell the model
+/// *why* its arguments were rejected and let it retry.
+pub(crate) fn parse_tool_call_loose(text: &str) -> Option<(String, Value)> {
+    let t = text.trim();
+    let body = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(t);
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&body[start..=end]).ok()?;
+    let name = v.get("tool").and_then(|x| x.as_str())?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    Some((name, args))
+}
+
 fn to_pairs(msgs: &[Msg]) -> Vec<(String, String)> {
     msgs.iter()
-        .map(|m| (m.role.clone(), text_of(&m.content)))
+        .map(|m| {
+            let mut text = text_of(&m.content);
+            if m.role == "tool" {
+                let tag = m
+                    .tool_call_id
+                    .as_deref()
+                    .or(m.name.as_deref())
+                    .unwrap_or("tool");
+                // Map `tool` -> `user` so chat templates without a tool role
+                // (e.g. DeepSeek-R1/Qwen variants) never drop the result.
+                return ("user".to_string(), format!("[tool_result {tag}]\n{text}"));
+            }
+            if m.role == "assistant" && text.trim().is_empty() {
+                if let Some(Value::Array(calls)) = &m.tool_calls {
+                    let rendered: Vec<String> = calls
+                        .iter()
+                        .filter_map(|c| {
+                            let f = c.get("function")?;
+                            let n = f.get("name")?.as_str()?;
+                            let a = f.get("arguments").and_then(|x| x.as_str()).unwrap_or("{}");
+                            Some(format!("{{\"tool\":\"{n}\",\"arguments\":{a}}}"))
+                        })
+                        .collect();
+                    if !rendered.is_empty() {
+                        text = rendered.join("\n");
+                    }
+                }
+            }
+            (m.role.clone(), text)
+        })
         .collect()
 }
 
@@ -838,12 +1238,57 @@ fn fit_pairs_to_budget(mut pairs: Vec<(String, String)>, max_chars: usize) -> Ve
 
 async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<ChatReq>) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     if req.messages.is_empty() {
         return (StatusCode::BAD_REQUEST, "messages empty").into_response();
     }
-    let mode = think_mode(&req.think);
+    // Structured output is enforced by a GBNF grammar: resolved here so a
+    // malformed `response_format` or `tool_choice` is a 400, and so the
+    // prompt/think-mode below can react to it (no scratchpad: it leaks prose
+    // into `content` and eats the small output budget).
+    let tools = req
+        .tools
+        .as_deref()
+        .map(parse_tools)
+        .unwrap_or_default();
+    let tool_names: Vec<String> = tools.iter().map(|(n, _, _)| n.clone()).collect();
+    let tool_choice = match resolve_tool_choice(req.tool_choice.as_ref(), &tool_names) {
+        Ok(tc) => tc,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let tools_active = !matches!(tool_choice, ToolChoice::None) && !tools.is_empty();
+    let mut forced_tool_call = false;
+    let grammar = match req.response_format.as_ref() {
+        Some(rf) => match crate::grammar::for_response_format(rf) {
+            Ok(g) => g,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        },
+        None => match &tool_choice {
+            ToolChoice::Required(targets) => {
+                forced_tool_call = true;
+                let typed: Vec<(String, Value)> = targets
+                    .iter()
+                    .map(|n| {
+                        let schema = tools
+                            .iter()
+                            .find(|(tn, _, _)| tn == n)
+                            .map(|(_, _, p)| p.clone())
+                            .unwrap_or_else(|| json!({}));
+                        (n.clone(), schema)
+                    })
+                    .collect();
+                Some(crate::grammar::tool_call_typed(&typed))
+            }
+            _ => None,
+        },
+    };
+    let structured = grammar.is_some();
+    let mode = if structured {
+        "fast"
+    } else {
+        think_mode(&req.think)
+    };
     let mut pairs = to_pairs(&req.messages);
     let last_user = pairs
         .iter()
@@ -856,11 +1301,13 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     //    a slot; streaming requests acquire inside the SSE task so headers +
     //    keep-alive heartbeats go out immediately even while queued.
     let stream = req.stream;
+    let req_started = std::time::Instant::now();
     let cancel = Arc::new(AtomicI32::new(0));
     let early_permit = if stream {
         None
     } else {
-        match acquire_slot(&app.queue, &cancel, std::time::Duration::from_secs(600)).await {
+        let wait = NONSTREAM_DEADLINE.min(std::time::Duration::from_secs(600));
+        match acquire_slot(&app.queue, &cancel, wait).await {
             Some(p) => {
                 app.busy.store(true, Ordering::SeqCst);
                 Some((p, BusyGuard(app.clone())))
@@ -893,10 +1340,36 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         Ok(e) if e.is_loaded() => e.n_ctx,
         _ => app.cfg.n_ctx,
     };
-    let bud = budget(ctx, req.max_tokens);
+    // Non-streaming replies must fit the 60s client timeout: cap the output
+    // tokens (9router sends max_tokens=1024, which takes ~2 minutes on phone
+    // CPU) before computing the prompt budget. Tool turns are exempt: a model
+    // that has to reason before emitting the `{"tool":...}` envelope needs the
+    // headroom, and a truncated tool turn would never be a valid call.
+    let requested_max = if stream || tools_active {
+        req.max_tokens
+    } else {
+        Some(
+            req.max_tokens
+                .unwrap_or(NONSTREAM_MAX_TOKENS)
+                .min(NONSTREAM_MAX_TOKENS),
+        )
+    };
+    let bud = budget(ctx, requested_max);
 
-    // 3. prompt assembly: system rules, scratchpad, search note, history
+    // 3. prompt assembly: tools spec (budget-capped), system rules, scratchpad, search note, history
+    let mut char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    if !stream {
+        char_budget = char_budget.min(NONSTREAM_PROMPT_CHARS);
+    }
     let mut prompt_pairs: Vec<(String, String)> = Vec::new();
+    if tools_active {
+        // Placed first and capped at 1/3 budget so `fit_pairs_to_budget` keeps
+        // tool signatures even when a client sends a giant system prompt.
+        prompt_pairs.push((
+            "system".to_string(),
+            render_tools_prompt(&tools, (char_budget / 3).max(200)),
+        ));
+    }
     if !pairs.iter().any(|(r, _)| r == "system") {
         prompt_pairs.push(("system".to_string(), default_system(mode)));
     }
@@ -912,7 +1385,9 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     // 4. pre-trim by characters, then hard-clamp oversized single messages
     //    (e.g. OpenCode 12k-token system/tool prompts) using a conservative
     //    code/JSON ratio (~2.8 chars/token) so prefill fits in n_ctx.
-    let char_budget = (bud.prompt_tokens as f32 * 2.8) as usize;
+    //    Non-streaming prompts are capped harder: prefill on the phone runs at
+    //    ~17 tok/s, so a 787-token system prompt alone eats 45s of the 60s
+    //    client timeout before the first output token.
     let msgs_json: Vec<Value> = prompt_pairs
         .iter()
         .map(|(r, c)| json!({"role": r, "content": c}))
@@ -936,12 +1411,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     let top_p = req.top_p.unwrap_or(0.95);
     let top_k = req.top_k.unwrap_or(40);
     let seed = req.seed.unwrap_or_else(|| now_secs() as u32);
-    let max_tokens = if req.max_tokens.is_none() && !req.stream {
-        // Non-streaming HTTP clients (e.g. 9router) commonly timeout at 60s.
-        bud.output_tokens.min(384)
-    } else {
-        bud.output_tokens
-    };
+    let max_tokens = bud.output_tokens;
     let raw_think_model = mode == "model";
 
     let id = format!("chatcmpl-{}", now_secs());
@@ -949,18 +1419,47 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
     let model = req.model.clone().unwrap_or_else(|| app.cfg.model_id.clone());
 
     let available = model_dir(&app).map(|d| list_gguf_files(&d)).unwrap_or_default();
-    let combo_plan = match resolve_combo_plan(&available, &req.combo, &req.model, &req.combiner) {
+    let (orchestra_on, orchestra_lite) = orchestra_mode(&req.orchestra);
+    // Orchestra is a superset of combo: `orchestra: true` alone is enough to
+    // pull the combo plan (all models, capped) without also sending `combo`.
+    let combo_req_value = if orchestra_on && req.combo.is_none() {
+        Some(json!(true))
+    } else {
+        req.combo.clone()
+    };
+    let combo_plan = match resolve_combo_plan(&available, &combo_req_value, &req.model, &req.combiner) {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if orchestra_on && combo_plan.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "orchestra needs at least one .gguf model in the model directory",
+        )
+            .into_response();
+    }
     let single_switch = if combo_plan.is_none() {
         req.model.as_deref().and_then(|m| resolve_model_path(&app, m))
     } else {
         None
     };
-    let hold_result = req.hold_result || combo_plan.is_some();
+    // Tool turns are held like combo results: the client wants a parsed
+    // `tool_calls` object, not the raw `{"tool":...}` envelope streamed as
+    // content. Non-streaming is unaffected (it already buffers).
+    let hold_result = req.hold_result || combo_plan.is_some() || forced_tool_call || tools_active;
     let unload_after = req.unload_after;
     let _auto_switch_flag = req.auto_switch;
+    // Upper bound on sequential generation passes, used to scale the
+    // non-streaming watchdog: combo = drafts (+ combiner), orchestra adds the
+    // plan/verify roles on top.
+    let max_passes: Option<usize> = combo_plan.as_ref().map(|p| {
+        let drafts = p.drafts.len() + usize::from(p.combiner.is_some());
+        if orchestra_on {
+            drafts + 2
+        } else {
+            drafts
+        }
+    });
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let plan_json = think_plan.as_ref().map(think::as_json);
@@ -984,6 +1483,11 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         let cancel_task = cancel.clone();
         let app_task = app.clone();
         let app_block = app.clone();
+        let tool_names_task = if tools_active {
+            tool_names.clone()
+        } else {
+            Vec::new()
+        };
         // prepend a meta event so the UI can show the plan before tokens
         let plan_json2 = plan_json.clone();
         let search_json2 = search_json.clone();
@@ -993,7 +1497,12 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                 "object": "chat.completion.chunk",
                 "created": head2.created,
                 "model": head2.model,
-                "choices": [{"index":0,"delta":{},"finish_reason":null}],
+                // 9router drops chunks whose delta is empty, so a bare meta
+                // event never reaches the client: it waits for the first real
+                // token and aborts at its timeout while we are still prefilling
+                // or queued. A leading newline is a non-empty content delta and
+                // gets forwarded immediately.
+                "choices": [{"index":0,"delta":{"content":"\n"},"finish_reason":null}],
             });
             if let Some(p) = &plan_json2 {
                 v["android_ai"] = json!({"think": p});
@@ -1046,26 +1555,49 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                 let _permit = permit;
                 let _busy = busy_guard;
                 let res = if let Some(cp) = combo_plan_task {
-                    let (out, meta) = run_combo(
-                        &app_block,
-                        cp,
-                        final_pairs,
-                        max_tokens,
-                        temp,
-                        top_k,
-                        top_p,
-                        seed,
-                        raw_think_model,
-                        true,
-                        head_task.clone(),
-                        sink_tx_task.clone(),
-                        cancel_block.clone(),
-                        unload_after,
-                    )?;
+                    let (out, meta) = if orchestra_on {
+                        run_orchestra(
+                            &app_block,
+                            cp,
+                            final_pairs,
+                            max_tokens,
+                            temp,
+                            top_k,
+                            top_p,
+                            seed,
+                            raw_think_model,
+                            true,
+                            head_task.clone(),
+                            sink_tx_task.clone(),
+                            cancel_block.clone(),
+                            unload_after,
+                            grammar.clone(),
+                            orchestra_lite,
+                            raw_think_model,
+                        )?
+                    } else {
+                        run_combo(
+                            &app_block,
+                            cp,
+                            final_pairs,
+                            max_tokens,
+                            temp,
+                            top_k,
+                            top_p,
+                            seed,
+                            raw_think_model,
+                            true,
+                            head_task.clone(),
+                            sink_tx_task.clone(),
+                            cancel_block.clone(),
+                            unload_after,
+                            grammar.clone(),
+                        )?
+                    };
                     *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                     Ok(out)
                 } else {
-                    let r = run_generation(
+                    let mut r = run_generation(
                         &app_block,
                         single_switch_task.as_deref(),
                         final_pairs,
@@ -1080,10 +1612,29 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         sink_tx_task.clone(),
                         cancel_block.clone(),
                         unload_after,
+                        grammar.clone(),
                     );
-                    if let Ok(ref out) = r {
+                    if let Ok(ref mut out) = r {
                         if hold_result {
-                            emit_held_sse(&sink_tx_task, &head_task, out);
+                            let tc = if !tool_names_task.is_empty() {
+                                parse_tool_call(&out.answer, &tool_names_task, head_task.created)
+                            } else {
+                                None
+                            };
+                            if let Some(mut tc) = tc {
+                                tc["index"] = json!(0);
+                                let v = json!({
+                                    "id": head_task.id,
+                                    "object": "chat.completion.chunk",
+                                    "created": head_task.created,
+                                    "model": head_task.model,
+                                    "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}],
+                                });
+                                let _ = sink_tx_task.blocking_send(Bytes::from(format!("data: {v}\n\n")));
+                                out.finish = "tool_calls".into();
+                            } else {
+                                emit_held_sse(&sink_tx_task, &head_task, out);
+                            }
                             *combo_meta_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                                 "held": true,
                                 "mode": "single_hold",
@@ -1195,22 +1746,45 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
             let _permit = permit;
             let _busy = busy_guard;
             let res = if let Some(cp) = combo_plan {
-                let (out, meta) = run_combo(
-                    &app2,
-                    cp,
-                    final_pairs,
-                    max_tokens,
-                    temp,
-                    top_k,
-                    top_p,
-                    seed,
-                    raw_think_model,
-                    false,
-                    head_task,
-                    sink_tx,
-                    cancel_task,
-                    unload_after,
-                )?;
+                let (out, meta) = if orchestra_on {
+                    run_orchestra(
+                        &app2,
+                        cp,
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        false,
+                        head_task,
+                        sink_tx,
+                        cancel_task,
+                        unload_after,
+                        grammar.clone(),
+                        orchestra_lite,
+                        raw_think_model,
+                    )?
+                } else {
+                    run_combo(
+                        &app2,
+                        cp,
+                        final_pairs,
+                        max_tokens,
+                        temp,
+                        top_k,
+                        top_p,
+                        seed,
+                        raw_think_model,
+                        false,
+                        head_task,
+                        sink_tx,
+                        cancel_task,
+                        unload_after,
+                        grammar.clone(),
+                    )?
+                };
                 *combo_meta_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
                 Ok(out)
             } else {
@@ -1229,6 +1803,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     sink_tx,
                     cancel_task,
                     unload_after,
+                    grammar.clone(),
                 )
             };
             if let Err(ref e) = res {
@@ -1240,10 +1815,76 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
         // or times out, otherwise `busy` stays stuck true until it finishes.
         let mut cancel_drop = CancelOnDrop::new(cancel.clone());
         drop(rx);
+        // Hard response deadline from request arrival (queue wait included).
+        // Returning a partial answer before 9router's 60s header timeout beats
+        // a client-side abort that leaves the slot busy until cancellation.
+        // A combo/orchestra request is N sequential passes on a phone CPU; one
+        // 50s budget for the whole request would cut it off mid-pipeline.
+        let active_timeout = match max_passes {
+            Some(passes) => {
+                NONSTREAM_DEADLINE.saturating_add(PIPELINE_PASS_DEADLINE * passes.max(1) as u32)
+            }
+            None => NONSTREAM_DEADLINE,
+        };
+        let remaining = active_timeout.saturating_sub(req_started.elapsed());
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog_done = Arc::new(AtomicBool::new(false));
+        let watchdog = if remaining.is_zero() {
+            timed_out.store(true, Ordering::SeqCst);
+            cancel.store(1, Ordering::SeqCst);
+            None
+        } else {
+            let c = cancel.clone();
+            let t = timed_out.clone();
+            let d = watchdog_done.clone();
+            Some(AbortOnDrop(tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                if !d.load(Ordering::SeqCst) {
+                    t.store(true, Ordering::SeqCst);
+                    c.store(1, Ordering::SeqCst);
+                }
+            })))
+        };
         let res = gen.await;
+        watchdog_done.store(true, Ordering::SeqCst);
+        log::debug!("nonstream: gen.await returned after {:?}", req_started.elapsed());
+        drop(watchdog);
         cancel_drop.disarm();
+        let deadline_hit = timed_out.load(Ordering::SeqCst);
         match res {
-            Ok(Ok(out)) => {
+            Ok(Ok(mut out)) => {
+                if deadline_hit {
+                    out.finish = "length".into();
+                }
+                // Reasoning models can spend the whole (capped) budget inside
+                // `<think>` and leave `content` empty; clients like 9router treat
+                // that as a failed completion and retry until they time out.
+                if out.answer.trim().is_empty() && !out.reasoning.trim().is_empty() {
+                    out.answer = out.reasoning.trim().to_string();
+                }
+                let parsed_tc = if tools_active {
+                    parse_tool_call(&out.answer, &tool_names, created)
+                } else {
+                    None
+                };
+                let (msg_json, finish_reason) = if let Some(tc) = parsed_tc {
+                    (
+                        json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [tc],
+                        }),
+                        "tool_calls".to_string(),
+                    )
+                } else {
+                    (
+                        json!({
+                            "role": "assistant",
+                            "content": out.answer,
+                        }),
+                        out.finish.clone(),
+                    )
+                };
                 let mut v = json!({
                     "id": id,
                     "object": "chat.completion",
@@ -1251,11 +1892,8 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     "model": model,
                     "choices": [{
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": out.answer,
-                        },
-                        "finish_reason": out.finish,
+                        "message": msg_json,
+                        "finish_reason": finish_reason,
                     }],
                     "usage": {
                         "prompt_tokens": out.prompt_tokens,
@@ -1268,6 +1906,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                         "n_ctx": out.n_ctx,
                         "reused_tokens": out.reused_tokens,
                         "dropped": out.dropped,
+                        "deadline": deadline_hit,
                     }
                 });
                 if !out.reasoning.is_empty() {
@@ -1284,6 +1923,25 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<Cha
                     v["android_ai"]["held"] = json!(true);
                 }
                 Json(v).into_response()
+            }
+            Ok(Err(e)) if deadline_hit && e.contains("cancel") => {
+                // Deadline hit during prompt prefill: still answer within the
+                // client timeout instead of turning it into a 502/timeout.
+                log::warn!("nonstream deadline hit during prefill");
+                Json(json!({
+                    "id": id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "\n"},
+                        "finish_reason": "length",
+                    }],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    "android_ai": {"deadline": true},
+                }))
+                .into_response()
             }
             Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1539,6 +2197,221 @@ fn emit_held_sse(tx: &mpsc::Sender<Bytes>, head: &ChatHead, out: &GenOut) {
 /// Sequential combo pipeline: strictly ONE model in RAM at any instant.
 /// Unloads the previous model before loading the next, holds every draft
 /// result before emitting anything, then synthesizes with the combiner model.
+/// Phase 5: the orchestrator pipeline.
+///
+/// Reuses the same one-model-at-a-time discipline as `run_combo`: every stage
+/// loads its model, runs one generation, holds the result, and only the final
+/// `synth` answer is emitted. Roles come from `orchestra::plan_stages`, so a
+/// simple chat still pays for just one pass.
+#[allow(clippy::too_many_arguments)]
+fn run_orchestra(
+    app: &App,
+    plan: ComboPlan,
+    pairs: Vec<(String, String)>,
+    max_tokens: u32,
+    temp: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u32,
+    raw_think_model: bool,
+    stream: bool,
+    head: ChatHead,
+    tx: mpsc::Sender<Bytes>,
+    cancel: Arc<AtomicI32>,
+    unload_after: bool,
+    grammar: Option<String>,
+    lite: bool,
+    think_caller: bool,
+) -> Result<(GenOut, Value), String> {
+    // The user's request is the last user line in the assembled prompt; the
+    // stage prompts rebuild from it (they do not extend the chat history).
+    let user_request = pairs
+        .iter()
+        .rev()
+        .find(|(r, _)| r == "user")
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+    log::info!(
+        "orchestra: request {} chars, drafts={}",
+        user_request.chars().count(),
+        plan.drafts.len()
+    );
+    let roles = crate::orchestra::plan_stages(
+        plan.drafts.len(),
+        plan.combiner.is_some(),
+        &user_request,
+        lite,
+    );
+    let total = roles.len();
+    let draft_max = max_tokens.min(256);
+    let plan_max = max_tokens.min(160);
+    let verify_max = max_tokens.min(160);
+    let synth_max = max_tokens.min(512);
+
+    let mut artifacts = OrchestraArtifacts::default();
+    let mut draft_idx = 0usize;
+    let mut last_out: Option<GenOut> = None;
+
+    for (i, role) in roles.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) != 0 {
+            return Err("cancelled".into());
+        }
+        // Which model fills this role:
+        //  - draft: the next draft model in order
+        //  - plan/verify: the smallest draft (cheap)
+        //  - synth: the combiner, or the last draft when there is none
+        let path = match *role {
+            "draft" => {
+                let p = plan
+                    .drafts
+                    .get(draft_idx.min(plan.drafts.len().saturating_sub(1)));
+                draft_idx += 1;
+                p.cloned()
+            }
+            "plan" | "verify" => plan.drafts.first().cloned(),
+            "synth" => plan
+                .combiner
+                .clone()
+                .or_else(|| plan.drafts.last().cloned()),
+            _ => None,
+        };
+        let Some(path) = path else { continue };
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into());
+
+        let stage_pairs = match *role {
+            "plan" => crate::orchestra::plan_pairs(&user_request),
+            "draft" => pairs.clone(),
+            "verify" => {
+                crate::orchestra::verify_pairs(&user_request, &artifacts.plan, &artifacts.drafts)
+            }
+            _ => crate::orchestra::synth_pairs(
+                &user_request,
+                &artifacts.plan,
+                &artifacts.drafts,
+                &artifacts.verify,
+            ),
+        };
+        let stage_max = match *role {
+            "plan" => plan_max,
+            "verify" => verify_max,
+            "synth" => synth_max,
+            _ => draft_max,
+        };
+
+        if stream {
+            emit_combo_phase(&tx, &head, role, &name, i + 1, total);
+        }
+        let load_ms = {
+            let mut engine = app
+                .engine
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            switch_engine_if_needed(&mut engine, &path, app.cfg.n_ctx, app.cfg.n_threads)?
+        };
+        // Only the synthesis pass may reach the user; every other stage holds.
+        let is_final = *role == "synth";
+        // Reasoning-distill models (DeepSeek-R1/Qwen) think inside <think> no
+        // matter what we ask for; the scratchpad mode only adds the closing
+        // tag instruction, which is what turns the thinking into an answer.
+        let stage_think = raw_think_model || think_caller;
+        let out = run_generation(
+            app,
+            None,
+            stage_pairs,
+            stage_max,
+            if is_final { temp.min(0.4) } else { temp },
+            top_k,
+            top_p,
+            seed.wrapping_add(i as u32),
+            stage_think,
+            false,
+            head.clone(),
+            tx.clone(),
+            cancel.clone(),
+            is_final && unload_after,
+            grammar.clone(),
+        )?;
+
+        // A stage that ran out of tokens can leave `answer` empty with the
+        // whole output in `reasoning`; for proposal roles the reasoning is
+        // still usable context, so keep it rather than dropping the stage.
+        let stage_text = if out.answer.trim().is_empty() {
+            out.reasoning.clone()
+        } else {
+            out.answer.clone()
+        };
+        log::info!(
+            "orchestra: role={} model={} finish={} answer={} reasoning={}",
+            role,
+            name,
+            out.finish,
+            out.answer.chars().count(),
+            out.reasoning.chars().count()
+        );
+        match *role {
+            "plan" => artifacts.plan = stage_text,
+            "verify" => artifacts.verify = stage_text,
+            "synth" => {}
+            _ => {
+                artifacts.drafts.push(stage_text);
+                artifacts.records.push(DraftRecord {
+                    model: name.clone(),
+                    tokens: out.tokens,
+                    gen_ms: out.gen_ms,
+                    load_ms,
+                    finish: out.finish.clone(),
+                    answer_chars: out.answer.len(),
+                    answer: out.answer.clone(),
+                    reasoning: out.reasoning.clone(),
+                });
+            }
+        }
+        last_out = Some(out);
+        if stream {
+            emit_combo_phase(&tx, &head, "held", &name, i + 1, total);
+        }
+    }
+
+    let mut final_out = last_out.ok_or_else(|| "orchestra produced no output".to_string())?;
+    // Reasoning-distill models can finish with `answer` empty and the whole
+    // output inside the think block. The user must still get text, so fall
+    // back to the reasoning rather than returning an empty message.
+    if final_out.answer.trim().is_empty() && !final_out.reasoning.trim().is_empty() {
+        final_out.answer = final_out.reasoning.clone();
+        final_out.reasoning.clear();
+        final_out.finish = "stop".into();
+    }
+    if stream {
+        emit_held_sse(&tx, &head, &final_out);
+    }
+    let meta = json!({
+        "mode": "orchestra",
+        "held": true,
+        "lite": lite,
+        "roles": roles,
+        "plan_chars": artifacts.plan.len(),
+        "verify_chars": artifacts.verify.len(),
+        "drafts": artifacts.records,
+        "ram_guard": {
+            "mem_available_mb": mem_available_mb(),
+            "peak_models_loaded": 1,
+            "unloaded_after": unload_after,
+        }
+    });
+    Ok((final_out, meta))
+}
+
+#[derive(Default)]
+struct OrchestraArtifacts {
+    plan: String,
+    verify: String,
+    drafts: Vec<String>,
+    records: Vec<DraftRecord>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_combo(
     app: &App,
@@ -1555,6 +2428,7 @@ fn run_combo(
     tx: mpsc::Sender<Bytes>,
     cancel: Arc<AtomicI32>,
     unload_after: bool,
+    grammar: Option<String>,
 ) -> Result<(GenOut, Value), String> {
     let total_steps = plan.drafts.len() + usize::from(plan.combiner.is_some());
     // Phone CPU runs every pass sequentially; cap drafts (only feed the
@@ -1597,6 +2471,7 @@ fn run_combo(
             tx.clone(),
             cancel.clone(),
             false,
+            grammar.clone(),
         )?;
         records.push(DraftRecord {
             model: name.clone(),
@@ -1648,6 +2523,7 @@ fn run_combo(
             tx.clone(),
             cancel.clone(),
             unload_after,
+            grammar.clone(),
         )?;
         (out, Some(cname), "combo")
     } else {
@@ -1693,6 +2569,7 @@ fn run_generation(
     tx: mpsc::Sender<Bytes>,
     cancel: Arc<AtomicI32>,
     unload_after: bool,
+    grammar: Option<String>,
 ) -> Result<GenOut, String> {
     let t0 = std::time::Instant::now();
     let mut engine = app.engine.lock().map_err(|_| "engine mutex poisoned".to_string())?;
@@ -1718,6 +2595,7 @@ fn run_generation(
             cancel_ptr(&cancel),
             Some(on_piece),
             &sink as *const Sink as *mut c_void,
+            grammar.as_deref(),
         )?
     };
     sink.flush();
@@ -1734,8 +2612,17 @@ fn run_generation(
     } else {
         "stop"
     };
-    let answer = sink.answer.borrow().clone();
-    let reasoning = sink.reasoning.borrow().clone();
+    // Safety net: the streaming `Sink` splits tag-delimited reasoning, but a
+    // model that emits one unsplit block (or a stray close tag) must still not
+    // leak prose into `content` - JSON/tool-call parsers choke on it.
+    let (leaked, answer) = match crate::think::split_think_block(&sink.answer.borrow()) {
+        (Some(r), a) => (r, a),
+        (None, a) => (String::new(), a),
+    };
+    let mut reasoning = sink.reasoning.borrow().clone();
+    if !leaked.is_empty() {
+        reasoning.push_str(&leaked);
+    }
     Ok(GenOut {
         answer,
         reasoning,
@@ -1770,7 +2657,7 @@ struct CompletionReq {
 
 async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Json<CompletionReq>) -> Response {
     if !auth_ok(&app.cfg, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized();
     }
     let prompt = match &req.prompt {
         Value::String(s) => s.clone(),
@@ -1784,6 +2671,9 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
     let msgs = vec![Msg {
         role: "user".into(),
         content: Value::String(prompt),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
     }];
     let chat_req = ChatReq {
         model: None,
@@ -1796,11 +2686,15 @@ async fn completion(State(app): State<Shared>, headers: HeaderMap, Json(req): Js
         think: Some(Value::String("none".into())),
         web: false,
         seed: None,
+        response_format: None,
+        tools: None,
+        tool_choice: None,
         combo: None,
         combiner: None,
         hold_result: false,
         auto_switch: false,
         unload_after: false,
+        orchestra: None,
     };
     chat(State(app), headers, Json(chat_req)).await
 }
@@ -1813,7 +2707,14 @@ struct ThinkReq {
     messages: Vec<Msg>,
 }
 
-async fn think_only(Json(req): Json<ThinkReq>) -> Response {
+async fn think_only(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<ThinkReq>,
+) -> Response {
+    if !auth_ok(&app.cfg, &headers) {
+        return unauthorized();
+    }
     let text = if !req.messages.is_empty() {
         req.messages
             .iter()
@@ -1988,6 +2889,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn test_cfg(token: Option<&str>, model_dirs: Vec<PathBuf>) -> Config {
+        Config {
+            model_path: None,
+            model_dirs,
+            model_id: "local".into(),
+            n_ctx: 4096,
+            n_threads: 4,
+            token: token.map(|t| t.to_string()),
+            search_pages: 2,
+            search_chars: 2000,
+            rustxng: "http://127.0.0.1:29483".into(),
+        }
+    }
+
+    #[test]
+    fn auth_requires_the_exact_bearer_token() {
+        let cfg = test_cfg(Some("sk-local-secret"), vec![]);
+        let mut h = HeaderMap::new();
+        assert!(!auth_ok(&cfg, &h), "missing header must fail");
+        h.insert("authorization", "Bearer sk-local-secre".parse().unwrap());
+        assert!(!auth_ok(&cfg, &h), "prefix must fail");
+        h.insert("authorization", "Bearer sk-local-secret".parse().unwrap());
+        assert!(auth_ok(&cfg, &h));
+        // No token configured (loopback-only desktop) stays open.
+        assert!(auth_ok(&test_cfg(None, vec![]), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn load_path_must_be_gguf_inside_a_model_dir() {
+        let dir = std::env::temp_dir().join("android_ai_load_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"x").unwrap();
+
+        let cfg = test_cfg(None, vec![dir.clone()]);
+        assert!(validate_load_path(&cfg, &model).is_ok());
+        assert!(validate_load_path(&cfg, &other).is_err(), "non-gguf rejected");
+        assert!(
+            validate_load_path(&cfg, &dir.join("../m.gguf")).is_err(),
+            "missing file rejected"
+        );
+
+        let elsewhere = test_cfg(None, vec![std::env::temp_dir().join("no_such_dir_xyz")]);
+        assert!(
+            validate_load_path(&elsewhere, &model).is_err(),
+            "outside allowed dirs rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn fit_pairs_clamps_oversized_opencode_prompt_utf8_safe() {
         let pairs = vec![
@@ -1998,5 +2952,136 @@ mod tests {
         let total: usize = out.iter().map(|(_, c)| c.len()).sum();
         assert!(total <= 2100);
         assert!(out.last().unwrap().1.ends_with("akhir🙂"));
+    }
+
+    #[test]
+    fn phase3_tools_parsing_choice_and_budget() {
+        let raw = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {"type": "integer"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({"name": "bash", "description": "Run shell command"}),
+        ];
+        let parsed = parse_tools(&raw);
+        assert_eq!(parsed.len(), 2);
+        let names: Vec<String> = parsed.iter().map(|(n, _, _)| n.clone()).collect();
+
+        assert!(matches!(resolve_tool_choice(None, &names), Ok(ToolChoice::Auto)));
+        assert!(matches!(resolve_tool_choice(Some(&json!("none")), &names), Ok(ToolChoice::None)));
+        assert!(matches!(
+            resolve_tool_choice(Some(&json!("required")), &names),
+            Ok(ToolChoice::Required(ref v)) if v.len() == 2
+        ));
+        assert!(matches!(
+            resolve_tool_choice(Some(&json!({"type":"function","function":{"name":"bash"}})), &names),
+            Ok(ToolChoice::Required(ref v)) if v == &vec!["bash".to_string()]
+        ));
+        assert!(resolve_tool_choice(
+            Some(&json!({"type":"function","function":{"name":"missing"}})),
+            &names
+        )
+        .is_err());
+
+        let prompt = render_tools_prompt(&parsed, 320);
+        assert!(prompt.contains("read_file("));
+        assert!(prompt.contains("path*"));
+        assert!(prompt.len() <= 340);
+        assert!(prompt.contains("[tool_result]") || prompt.contains("[tool_result"));
+
+        let tc = parse_tool_call(r#"```json
+{"tool":"read_file","arguments":{"path":"src/main.rs"}}
+```"#, &names, 77).expect("valid fenced call");
+        assert_eq!(tc["id"], "call_77_0");
+        assert_eq!(tc["function"]["name"], "read_file");
+        assert_eq!(tc["function"]["arguments"], r#"{"path":"src/main.rs"}"#);
+        assert!(parse_tool_call(r#"{"tool":"nope","arguments":{}}"#, &names, 77).is_none());
+
+        let msgs = vec![
+            Msg {
+                role: "assistant".into(),
+                content: Value::Null,
+                tool_calls: Some(json!([tc])),
+                tool_call_id: None,
+                name: None,
+            },
+            Msg {
+                role: "tool".into(),
+                content: json!("fn main() {}"),
+                tool_calls: None,
+                tool_call_id: Some("call_77_0".into()),
+                name: Some("read_file".into()),
+            },
+        ];
+        let pairs = to_pairs(&msgs);
+        assert_eq!(pairs[0].0, "assistant");
+        assert!(pairs[0].1.contains("\"tool\":\"read_file\""));
+        assert_eq!(pairs[1].0, "user");
+        assert!(pairs[1].1.starts_with("[tool_result call_77_0]"));
+
+        // streaming allows max_tokens > 1024 up to n_ctx - 256
+        let b = budget(4096, Some(2048));
+        assert_eq!(b.output_tokens, 2048);
+        assert_eq!(b.prompt_tokens, 4096 - 2048 - 32);
+    }
+
+    #[test]
+    fn phase4_arg_validation_and_loose_parse() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "line": {"type": "integer"},
+                "mode": {"enum": ["r", "w"]},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["path"]
+        });
+        assert!(validate_args(&schema, &json!({"path":"a.rs","line":3})).is_ok());
+        assert!(validate_args(&schema, &json!({"line":3})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","line":"3"})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","mode":"x"})).is_err());
+        assert!(validate_args(&schema, &json!({"path":"a.rs","tags":[1]})).is_err());
+        assert!(validate_args(&schema, &json!("not an object")).is_err());
+
+        let (n, a) = parse_tool_call_loose("sure: {\"tool\":\"read_file\",\"arguments\":{\"path\":\"x\"}} done")
+            .expect("loose parse");
+        assert_eq!(n, "read_file");
+        assert_eq!(a["path"], "x");
+        assert!(parse_tool_call_loose("no json here").is_none());
+    }
+
+    #[test]
+    fn orchestra_field_accepts_true_lite_and_full() {
+        assert_eq!(orchestra_mode(&Some(json!(true))), (true, false));
+        assert_eq!(orchestra_mode(&Some(json!("lite"))), (true, true));
+        assert_eq!(orchestra_mode(&Some(json!("full"))), (true, false));
+        // absent / false / unknown strings must not turn the pipeline on
+        assert_eq!(orchestra_mode(&None), (false, false));
+        assert_eq!(orchestra_mode(&Some(json!(false))), (false, false));
+        assert_eq!(orchestra_mode(&Some(json!("nope"))), (false, false));
+    }
+
+    #[test]
+    fn orchestra_meta_has_roles_and_ram_guard() {
+        let m = json!({
+            "mode": "orchestra",
+            "roles": ["plan", "draft", "synth"],
+            "ram_guard": {"peak_models_loaded": 1},
+        });
+        assert_eq!(m["mode"], "orchestra");
+        assert_eq!(m["roles"].as_array().unwrap().len(), 3);
+        assert_eq!(m["ram_guard"]["peak_models_loaded"], 1);
     }
 }

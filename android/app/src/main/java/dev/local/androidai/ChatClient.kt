@@ -72,6 +72,8 @@ object ChatClient {
         combiner: String = "",
         holdResult: Boolean = false,
         unloadAfter: Boolean = false,
+        orchestra: Boolean = false,
+        orchestraLite: Boolean = false,
     ): Flow<Delta> = callbackFlow {
         val arr = JSONArray()
         messages.forEach { (role, text) ->
@@ -91,6 +93,9 @@ object ChatClient {
                     put("combo", true)
                 }
                 if (combiner.isNotBlank()) put("combiner", combiner)
+            }
+            if (orchestra) {
+                put("orchestra", if (orchestraLite) "lite" else true)
             }
             if (holdResult) put("hold_result", true)
             if (unloadAfter) put("unload_after", true)
@@ -201,6 +206,7 @@ object ChatClient {
     fun postJson(port: Int, path: String, body: String): JSONObject? = runCatching {
         val req = Request.Builder()
             .url("http://127.0.0.1:$port$path")
+            .withAuth()
             .post(body.toRequestBody(json))
             .build()
         http.newCall(req).execute().use { r ->

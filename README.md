@@ -27,8 +27,9 @@ global cached_apps_freezer disabled` hack, no `NativeActivity`, no WebView.
 | Path | What |
 |---|---|
 | `src/jni_api.rs` | `Java_dev_local_androidai_RustBridge_{startEngine,stopEngine,status}`. Spawns the server on its own thread and returns immediately. |
-| `src/api.rs` | axum router: `/health`, `/v1/models`, `/v1/chat/completions` (stream + non-stream), `/v1/completions`, `/v1/think`, `/api/state`, `/api/load`, `/api/unload`, `/api/search`. |
+| `src/api.rs` | axum router: `/health`, `/v1/models`, `/v1/chat/completions` (stream + non-stream), `/v1/completions`, `/v1/think`, `/v1/tools/run`, `/api/state`, `/api/load`, `/api/unload`, `/api/search`; combo + `run_orchestra`. |
 | `src/think.rs` | Local thinking: a deterministic plan derived from the user's text (intent, language, constraints, steps, search query). No model involved. |
+| `src/orchestra.rs` | Role pipeline over the combo: `plan_stages`, stage prompts (`plan_pairs`, `verify_pairs`, `synth_pairs`), complexity heuristics. |
 | `src/ctxmgr.rs` | Context budget + trimming before the prompt is rendered. |
 | `src/search.rs` | Web search without an API key: RustXNG (`/search?format=json` + `/extract`) with DuckDuckGo HTML as fallback. |
 | `src/engine.rs`, `src/engine_state.rs` | llama.cpp FFI, load/feed/generate, stats, bench. |
@@ -75,8 +76,10 @@ env -u CC_aarch64_linux_android -u CXX_aarch64_linux_android \
 ./target/release/android-ai --model /path/to/model.gguf
 ```
 
-Tests: `cargo test --release` (12 unit tests: think-block splitting, multi-byte
-UTF-8 handling in the stream splitter, context budget, search parsing).
+Tests: `cargo test --lib` (41 unit tests: think-block splitting, multi-byte
+UTF-8 handling in the stream splitter, context budget, search parsing, API-key
+auth, `/api/load` path validation, grammar emission, tool-call parsing and
+argument validation, combo planning, orchestra role planning).
 
 ## Put a model on the phone
 
@@ -108,6 +111,13 @@ curl -N -X POST http://127.0.0.1:30128/v1/chat/completions \
 
 Request fields beyond OpenAI's: `think: "local" | "model" | "none"`, `web: true`.
 
+When an API key is set (the Android app always generates one), **every** API
+route requires `Authorization: Bearer <key>` — including `/api/load`,
+`/api/unload`, `/api/state`, `/api/search` and `/api/logs`. Only the web UI
+shell at `/` is public, and it asks for the key. `/api/load` additionally only
+accepts a `.gguf` file inside a known model directory, and clamps `ctx` /
+`threads` to sane ranges.
+
 ### Behaviour worth knowing
 
 - **One generation at a time.** llama.cpp is not re-entrant, so a second
@@ -127,6 +137,67 @@ Request fields beyond OpenAI's: `think: "local" | "model" | "none"`, `web: true`
 - **A 1.5B reasoning model spends tokens on its scratchpad.** `max_tokens` is
   1024 in the UI so the visible answer is not cut off empty; if the model
   never produces answer text the empty bubble is dropped from history.
+
+## Multi-model orchestration
+
+A phone cannot hold one big model, but it can hold **one small model at a
+time** and run several of them in sequence. That is the combo pipeline: unload
+the previous model, load the next, hold every intermediate result, synthesise
+once. Peak RAM is one model no matter how many take part.
+
+`orchestra` turns that pipeline into roles:
+
+```
+   plan    -> short numbered plan + APPROACH line      (cheapest draft model)
+   draft   -> one answer per model in the combo        (each draft model)
+   verify  -> concrete defects in the drafts           (cheapest draft model)
+   synth   -> final answer from plan + drafts + review (combiner)
+```
+
+```bash
+# full pipeline, 2 models, combiner = last model
+curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  http://127.0.0.1:20128/v1/chat/completions -d '{
+    "model": "combo",
+    "combo": ["model-a.gguf", "model-b.gguf"],
+    "combiner": "model-b.gguf",
+    "orchestra": true,
+    "messages": [{"role":"user","content":"Refactor src/api.rs and src/web.rs so the parser is shared"}]
+  }'
+
+# draft + synth only (skip plan/verify), or plain combo
+{"model":"combo","orchestra":"lite", ...}
+{"model":"combo", ...}
+```
+
+`orchestra: true` implies combo (all `.gguf` in the model dir, capped at 3) and
+holds every stage: only the `synth` answer is streamed as `content`, the rest
+arrives as progress events in `android_ai.combo` (`phase`: `switching`,
+`drafting`, `held`, `synth`, plus `index`/`total`). A simple chat turn still
+runs a single draft pass - `orchestra::plan_stages` drops `plan`/`verify` when
+the request is not complex, so nothing is spent on a greeting.
+
+The final JSON chunk carries `android_ai.combo`:
+
+```json
+{
+  "mode": "orchestra", "held": true, "lite": false,
+  "roles": ["plan", "draft", "draft", "verify", "synth"],
+  "plan_chars": 482, "verify_chars": 480,
+  "drafts": [{"model": "model-a.gguf", "finish": "length", "answer_chars": 0, ...}],
+  "ram_guard": {"mem_available_mb": 7906, "peak_models_loaded": 1, "unloaded_after": false}
+}
+```
+
+When the model is a reasoning distill (DeepSeek-R1/Qwen), a stage that runs out
+of tokens inside `<think>` still contributes: the reasoning text is used as
+that stage's artifact, and if the final answer is empty the reasoning becomes
+the answer instead of an empty message.
+
+A non-streaming combo/orchestra request gets a deadline proportional to its
+pass count (one 50 s budget per pass), because a 5-stage pipeline on a phone
+CPU takes minutes while a single chat answer must land inside a proxy's 60 s
+header timeout.
 
 ## Device notes (moto g57 power, Android 16)
 

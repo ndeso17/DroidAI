@@ -99,8 +99,7 @@ class EngineController(
     private fun modelPath(): String? {
         val sel = settings.selectedModel
         if (sel.isNotBlank()) {
-            val f = java.io.File(EngineFiles.modelsDir(ctx), sel)
-            if (f.isFile) return f.absolutePath
+            EngineFiles.resolve(ctx, sel)?.let { return it.absolutePath }
         }
         return EngineFiles.findModel(ctx)?.absolutePath
     }
@@ -155,15 +154,14 @@ class EngineController(
         autoLoadTried = true
         val name = settings.selectedModel
         if (name.isBlank()) return
-        val f = java.io.File(EngineFiles.modelsDir(ctx), name)
-        if (!f.isFile) return
+        if (EngineFiles.resolve(ctx, name) == null) return
         loadModel(scope, name)
     }
 
     /** Load a model file through the gateway (blocks on a background thread). */
     fun loadModel(scope: CoroutineScope, filename: String, onDone: (Boolean) -> Unit = {}) {
-        val file = java.io.File(EngineFiles.modelsDir(ctx), filename)
-        if (!file.isFile) {
+        val file = EngineFiles.resolve(ctx, filename)
+        if (file == null) {
             error = "file not found: $filename"
             onDone(false)
             return

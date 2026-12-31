@@ -198,33 +198,49 @@ int ai_engine_feed_cancel(ai_engine *e, const char *text, int add_special, int *
 // Not implemented: llama.cpp no longer exposes a cheap KV truncate here, so
 // callers just feed the full prompt. Kept out on purpose.
 
-static void rebuild_sampler(ai_engine *e, float temp, int top_k, float top_p, uint32_t seed) {
+// `grammar` (GBNF, may be NULL/empty) is added first in the chain: once the
+// logits are masked, every filter/sampler after it can only pick legal tokens,
+// so a 1.5B model still emits schema-valid JSON.
+static int rebuild_sampler(ai_engine *e, float temp, int top_k, float top_p, uint32_t seed,
+                           const char *grammar) {
     if (e->smpl) llama_sampler_free(e->smpl);
     struct llama_sampler_chain_params sp = llama_sampler_chain_default_params();
     sp.no_perf = true;
     e->smpl = llama_sampler_chain_init(sp);
     // repetition control: cheap and it stops the 1.5B class from looping
     llama_sampler_chain_add(e->smpl, llama_sampler_init_penalties(e->n_vocab, 64, 1.1f, 0.0f, 0.0f));
+    if (grammar && *grammar) {
+        struct llama_sampler *gs = llama_sampler_init_grammar(e->vocab, grammar, "root");
+        if (!gs) {
+            set_err(e, "invalid GBNF grammar");
+            return -1;
+        }
+        llama_sampler_chain_add(e->smpl, gs);
+    }
     if (top_k > 0) llama_sampler_chain_add(e->smpl, llama_sampler_init_top_k(top_k));
     if (top_p > 0.0f && top_p < 1.0f) llama_sampler_chain_add(e->smpl, llama_sampler_init_top_p(top_p, 1));
     if (temp > 0.0f) llama_sampler_chain_add(e->smpl, llama_sampler_init_temp(temp));
     llama_sampler_chain_add(e->smpl, temp <= 0.0f ? llama_sampler_init_greedy() : llama_sampler_init_dist(seed));
+    return 0;
 }
 
 // Generate up to max_tokens. Calls cb for each piece. `cancel` (may be NULL) is
 // polled before every token so a client disconnect stops the work.
 int ai_engine_generate(ai_engine *e, int max_tokens, float temp, int top_k, float top_p,
                        uint32_t seed, int *cancel,
-                       void (*cb)(const char *piece, void *ud), void *ud) {
+                       void (*cb)(const char *piece, void *ud), void *ud,
+                       const char *grammar) {
     if (!e || !e->ctx) return -1;
-    rebuild_sampler(e, temp, top_k, top_p, seed);
+    if (rebuild_sampler(e, temp, top_k, top_p, seed, grammar) != 0) return -1;
 
     char piece[256];
     int produced = 0;
     for (int i = 0; i < max_tokens; i++) {
         if (cancel && atomic_load((_Atomic int *)cancel)) break;
+        // NOTE: llama_sampler_sample() already calls llama_sampler_accept();
+        // accepting a second time double-advances the grammar sampler and
+        // aborts the process once a grammar has completed its root rule.
         llama_token tok = llama_sampler_sample(e->smpl, e->ctx, -1);
-        llama_sampler_accept(e->smpl, tok);
         if (llama_vocab_is_eog(e->vocab, tok)) break;
         int n = llama_token_to_piece(e->vocab, tok, piece, (int32_t)sizeof(piece), 0, true);
         if (n < 0) n = 0;
@@ -309,12 +325,11 @@ int ai_engine_debug_step(ai_engine *e, const char *text, int steps) {
     if (n < 0) return -1;
     fprintf(stderr, "[dbg] fed %d tokens, n_past=%d\n", n, e->n_past);
     fprintf(stderr, "[dbg] timings: load=%d ms, n_batch=%d, threads=%d\n", (int)e->load_ms, e->n_batch, e->n_threads);
-    rebuild_sampler(e, 0.0f, 40, 0.95f, 1);
+    rebuild_sampler(e, 0.0f, 40, 0.95f, 1, NULL);
     for (int i = 0; i < steps; i++) {
         fprintf(stderr, "[dbg] sampling %d\n", i);
         llama_token tok = llama_sampler_sample(e->smpl, e->ctx, -1);
         fprintf(stderr, "[dbg] sampled %d\n", tok);
-        llama_sampler_accept(e->smpl, tok);
         if (decode_tokens(e, &tok, 1) != 0) return -1;
         fprintf(stderr, "[dbg] decoded %d, n_past=%d\n", tok, e->n_past);
     }

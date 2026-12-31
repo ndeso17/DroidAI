@@ -18,8 +18,11 @@ pub mod api;
 pub mod ctxmgr;
 pub mod engine;
 pub mod engine_state;
+pub mod grammar;
+pub mod orchestra;
 pub mod search;
 pub mod think;
+pub mod tools_run;
 pub mod web;
 
 #[cfg(target_os = "android")]

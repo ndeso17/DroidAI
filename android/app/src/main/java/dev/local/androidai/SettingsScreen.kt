@@ -1033,9 +1033,53 @@ private fun ComboModelCard(settings: AppSettings, models: ModelManager) {
                     }
                 }
             }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Orchestrator (Plan → Draft → Verify → Synth)", color = P.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Explicit roles across the combo, still one model in RAM",
+                        color = P.textD,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = settings.orchestraEnabled,
+                    onCheckedChange = {
+                        settings.orchestraEnabled = it
+                        settings.save()
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AppColors.accent,
+                    ),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Orchestrator Lite", color = P.text, fontSize = 13.sp)
+                    Text(
+                        "Skip plan/verify passes: draft + synth only (faster)",
+                        color = P.textD,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = settings.orchestraLite,
+                    onCheckedChange = {
+                        settings.orchestraLite = it
+                        settings.save()
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AppColors.accent,
+                    ),
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Text(
-                "API clients can also send \"model\": \"combo\", \"hold_result\": true, \"unload_after\": true.",
+                "API clients can also send \"model\": \"combo\", \"orchestra\": true, \"hold_result\": true, \"unload_after\": true.",
                 color = P.textD,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,

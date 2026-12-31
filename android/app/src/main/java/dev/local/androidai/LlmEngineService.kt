@@ -75,8 +75,7 @@ class LlmEngineService : Service() {
             // Restart = stop the old listener first so the new port/host binds.
             runCatching { RustBridge.stopEngine() }
             val model = if (settings.selectedModel.isNotBlank()) {
-                val f = java.io.File(EngineFiles.modelsDir(this), settings.selectedModel)
-                if (f.isFile) f.absolutePath else null
+                EngineFiles.resolve(this, settings.selectedModel)?.absolutePath
             } else {
                 EngineFiles.findModel(this)?.absolutePath
             }
